@@ -3,8 +3,49 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#061722">
-<title>Fiabam · v556</title>
+<meta name="theme-color" content="#17100d">
+<meta name="application-name" content="FIABAM">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="FIABAM">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
+<script>
+(() => {
+  let pending;
+  const installed = () => navigator.standalone===true || matchMedia('(display-mode:standalone), (display-mode:fullscreen)').matches;
+  const ios = 'standalone' in navigator || /iPhone|iPad|iPod/.test(navigator.userAgent);
+  function refresh(){window.dispatchEvent(new Event('fiabam-install-change'))}
+  window.addEventListener('beforeinstallprompt',event=>{
+    event.preventDefault();
+    pending=event;
+    refresh();
+  });
+  window.addEventListener('appinstalled',()=>{pending=null;refresh()});
+  window.fiabamInstall={
+    available(){return !installed() && (!!pending || ios || /Android/.test(navigator.userAgent))},
+    async launch(){
+      const prompt=pending;
+      if(prompt){
+        pending=null;
+        try{await prompt.prompt();await prompt.userChoice;return ''}catch{}
+      }
+      return ios?'Open FIABAM in Safari. Tap Share, then Add to Home Screen and choose Open as Web App.':
+        'Open FIABAM in Chrome. In the browser menu, choose Install app or Add to Home screen.';
+    }
+  };
+  if('serviceWorker' in navigator && window.isSecureContext){
+    window.addEventListener('load',()=>{
+      navigator.serviceWorker.register('./sw.js',{scope:'./',updateViaCache:'none'})
+        .catch(err=>console.warn('Offline play unavailable',err));
+    },{once:true});
+  }
+})();
+</script>
+
+<title>Fiabam · v557</title>
 <style>
 *{box-sizing:border-box}
 html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#061722;overscroll-behavior:none}
@@ -29,7 +70,7 @@ if(navigator.userAgentData?.mobile===true || (smallScreen&&touchScreen)){
 </script>
 </head>
 <body>
-<div id="table"><iframe title="FIABAM" id="fiabam" allowfullscreen src="./game.html"></iframe></div>
+<div id="table"><iframe title="FIABAM" id="fiabam" allowfullscreen src="./game.html?v=557"></iframe></div>
 <script>
 const gameFrame=document.getElementById('fiabam');
 gameFrame.addEventListener('load',()=>gameFrame.focus({preventScroll:true}),{once:true});
