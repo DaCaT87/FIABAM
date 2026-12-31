@@ -1,13 +1,13 @@
 'use strict';
 // Each release is cached as a unit. An incomplete install keeps the previous worker active.
-const version = '565';
+const version = '566';
 const cachePrefix = 'fiabam-app-' + self.registration.scope + '-';
 const current = cachePrefix + version;
 const here = path => new URL(path, self.registration.scope).href;
 const start = here('./');
 const pages = new Set([start,here('./index.html')]);
 const core = ['./game.html?v='+version,'./cards.js','./art.js','./world.js','./effects.js',
-              './mode-training-565.webp','./mode-tavern-565.webp',
+              './mode-training-566.webp','./mode-tavern-565.webp',
               './manifest.webmanifest','./icon-180.png','./icon-192.png','./icon-512.png'].map(here);
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(current);

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#061722">
-<title>Fiabam · v565</title>
+<title>Fiabam · v566</title>
 <script>
 // The game frame is the viewport. Ignore transient empty sizes during startup.
 (function () {
@@ -2537,7 +2537,7 @@ img{-webkit-user-drag:none}
 .leapRose555.leapRival555{z-index:8500;background:radial-gradient(ellipse at center,#17151b9e,#17151b85 55%,#16131d72);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
 .leapRose555>.back{position:absolute;height:auto;aspect-ratio:.784}
 </style>
-<link rel="preload" href="./mode-training-565.webp" as="image" fetchpriority="low">
+<link rel="preload" href="./mode-training-566.webp" as="image" fetchpriority="low">
 <link rel="preload" href="./mode-tavern-565.webp" as="image" fetchpriority="low">
 </head>
 <body><svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true"><defs><filter id="leaderTargetContour" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB"><feMorphology in="SourceAlpha" operator="dilate" radius="1.8" result="expanded"/><feComposite in="expanded" in2="SourceAlpha" operator="out" result="edge"/><feFlood flood-color="#8ce56b" result="green"/><feComposite in="green" in2="edge" operator="in" result="outline"/><feMerge><feMergeNode in="outline"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="leaderTargetContourFocus" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB"><feMorphology in="SourceAlpha" operator="dilate" radius="2.45" result="expanded"/><feComposite in="expanded" in2="SourceAlpha" operator="out" result="edge"/><feFlood flood-color="#bcf994" result="green"/><feComposite in="green" in2="edge" operator="in" result="outline"/><feMerge><feMergeNode in="outline"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs></svg>
@@ -6190,11 +6190,11 @@ function choosePlayMode(){
  if(duelGuest563())return startHomeDuel563();
  homeDeckPicker(false);
  const option=(id,act,art,label)=>button(act,
-   '<span class="modeArt"><img src="./mode-'+art+'-565.webp" alt="" draggable="false"></span>'+
+   '<span class="modeArt"><img src="./mode-'+art+'.webp" alt="" draggable="false"></span>'+
    '<span class="modeLabel">'+label+'</span>','modePick','id="'+id+'" type="button"');
  show('playModes','Choose a Mode','<div class="modeGrid">'+
-   option('computerPlay','playComputer','training','VS COMPUTER')+
-   option('duelPlay','duelPlay563','tavern','FRIENDLY DUEL')+
+   option('computerPlay','playComputer','training-566','VS COMPUTER')+
+   option('duelPlay','duelPlay563','tavern-565','FRIENDLY DUEL')+
    '</div>','simpleDialog playModes');
 }
 
