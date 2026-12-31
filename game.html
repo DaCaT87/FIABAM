@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#061722">
-<title>Fiabam · v562</title>
+<title>Fiabam · v563</title>
 <script>
 // The game frame is the viewport. Ignore transient empty sizes during startup.
 (function () {
@@ -3938,7 +3938,7 @@ function apply(g,m){
      u=summon(g,p,id,r,playedPower,m.bcCopy?{copy:true}:{},m.bcCopy?undefined:m.position);
      if(m.bcCopy&&u)markArrival(g,u,'spawn',m.bcSpawnSource||0);
    }
-   log(g,p,'Play '+(c.neutral&&bcTrap(id)&&p===1?'a face-down Trap':c.name)+(r>=0?' in '+rowNames[r].toLowerCase():'')+(t?' on '+bcName(t,0):'')+'.');
+   log(g,p,'Play '+(c.neutral&&bcTrap(id)&&(p===1||g.friendlyDuel)?'a face-down Trap':c.name)+(r>=0?' in '+rowNames[r].toLowerCase():'')+(t?' on '+bcName(t,0):'')+'.');
    if(g.status!=='play')return true;
    if(!c.spell&&!c.disloyal&&!enterPlayedCharacter(g,p,u,t)){bcDrain(g);completeKO(g);return true;}
  }
@@ -4043,7 +4043,7 @@ function apply(g,m){
   const job=g.choice;if(!job)return false;
   if(job.kind?.startsWith('bc:'))return bcResolve(g,i);
   const {p,id,uid,options}=job,s=g.sides[p],top=options[0],c=cards[top];
-  if(id==='p8'){const k=s.deck.indexOf(options[i]);if(k<0)return false;pushHand(s,s.deck.splice(k,1)[0]);log(g,p,'Raider Octopus retrieves '+cards[options[i]].name+'.')}
+  if(id==='p8'){const k=s.deck.indexOf(options[i]);if(k<0)return false;pushHand(s,s.deck.splice(k,1)[0]);log(g,p,g.friendlyDuel?'Raider Octopus retrieves an Artifact.':'Raider Octopus retrieves '+cards[options[i]].name+'.')}
   else {
     if(![0,1].includes(i)||top!==s.deck[0])return false;
     const valid=lanternTargets(g,p,c),v=target===undefined?valid[0]:valid.find(x=>x.uid===target);
@@ -5742,7 +5742,512 @@ const {cards:C,names,rowNames,total,sum,all,find,leader,title,moves}=Fable;
 const stage=$('#stage'),dlg=$('#modal'),tip=$('#tip'),notice=$('#notice'),fx=$('#effects');
 const ic=(id,cl='')=>`<svg aria-hidden="true" class="ico ${cl}"><use href="#${id}"></use></svg>`;
 const button=(act,txt,cl='softbtn',extra='')=>`<button class="${cl}" data-act="${act}" ${extra}>${txt}</button>`;
-const tool=(act,id,label)=>button(act,ic(id),'round',`aria-label="${label}" data-hint="${label}"`);
+// Both clients use seat 0 for their local player. Only the host deals.
+function startDuelState(f0, ids0, f1, ids1) {
+  if (!Fable.legal(ids0, f0) || !Fable.legal(ids1, f1)) throw new Error('Invalid deck');
+  // start() deals the selected deck to seat 0 and generates a bot for seat 1.
+  // Keep the first initiative draw and its log, plus each player's own deal.
+  const g = Fable.start(f0, ids0, 1, f1);
+  g.sides[1] = Fable.start(f1, ids1, 1, f0).sides[0];
+  return g;
+}
+
+function flipDuelState(g) {
+  // A JSON round trip also breaks shared references in visual snapshots.
+  // The reviver visits each unit, its origin and nested move records once.
+  return JSON.parse(JSON.stringify(g), (key, value) => {
+    switch (key) {
+      case 'turn': case 'first': case 'winner': case 'actor':
+      case 'p': case 'owner': case 'side': case 'targetSide':
+      case 'hero': case 'by':
+        return value === 0 || value === 1 ? 1 - value : value;
+      // Only arrays indexed by seat. Rows, hand slots, targets and UIDs
+      // retain their original order, even when they have exactly two items.
+      case 'sides': case 'redrawing': case 'scores': case 'hp': case 'beforeRows':
+        return Array.isArray(value) && value.length === 2 ? value.reverse() : value;
+      case 'msg':
+        // Fable also writes the seat-ordered points into the round recap.
+        return typeof value === 'string'
+          ? value.replace(/ · (\d+) – (\d+)\.$/, ' · $2 – $1.') : value;
+      default:
+        return value;
+    }
+  });
+}
+
+// Friendly duels. No network or PeerJS code runs until host() or join().
+(() => {
+  'use strict';
+  const LABEL = 'fiabam-duel-1';
+  const INVITE = /^(?:#?duel=)?([0-9a-f]{32})\.([0-9a-f]{32})$/;
+  const MAX_MESSAGE = 2 * 1024 * 1024;
+  const LOST = 'Your opponent disconnected. Start a new duel to play again.';
+  const EXPIRED = 'This invite is no longer available. Ask your friend for a new link.';
+  const NETWORK = 'Cannot reach the duel server. Check your connection and try again.';
+  const TIMEOUT = 'Could not connect to your friend. Keep both games open or try another network.';
+  const BAD_LINK = 'Invalid duel invite. Open the complete link from your friend.';
+  const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    b => b.toString(16).padStart(2, '0')).join('');
+
+  let loading;
+  function loadPeer() {
+    if (window.Peer) return Promise.resolve(window.Peer);
+    if (!loading) loading = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      const fail = () => {
+        script.remove();
+        loading = null;
+        reject(new Error('Cannot load online play. Check your connection and try again.'));
+      };
+      const timer = setTimeout(fail, 15000);
+      script.src = './peerjs.min.js';
+      script.onload = () => { clearTimeout(timer); window.Peer ? resolve(window.Peer) : fail(); };
+      script.onerror = () => { clearTimeout(timer); fail(); };
+      document.head.appendChild(script);
+    });
+    return loading;
+  }
+
+  window.DuelChannel = class DuelChannel {
+    constructor(callbacks = {}) {
+      this.callbacks = callbacks;
+      this.session = null;
+    }
+    host() { this._start(null); }
+    join(fragment) {
+      this._start(INVITE.exec(String(fragment).trim().split('#').pop()) || false);
+    }
+
+    async _start(invite) {
+      this.close();
+      const session = this.session = { host: invite === null, pending: new Map() };
+      const fail = reason => this._fail(session, reason);
+      if (invite === false) return fail(BAD_LINK);
+      if (!window.RTCPeerConnection || !window.crypto?.subtle) {
+        return fail('Open the secure game link in a browser that supports WebRTC.');
+      }
+      let Peer;
+      try { Peer = await loadPeer(); }
+      catch (err) { return fail(err.message); }
+      if (this.session !== session) return;
+      const id = randomId();
+      const secret = session.host ? randomId() : invite[2];
+      try {
+        session.key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+          {name:'HMAC', hash:'SHA-256'}, false, ['sign','verify']);
+        if (this.session !== session) return;
+        session.peer = new Peer(id, {secure:true});
+      } catch { return fail(NETWORK); }
+
+      const peer = session.peer;
+      session.timer = setTimeout(() => fail(NETWORK), 18000);
+      peer.once('open', () => {
+        if (this.session !== session) return;
+        clearTimeout(session.timer);
+        if (session.host) {
+          session.timer = setTimeout(() => fail('The invitation expired. Create a new duel.'), 10 * 60000);
+          const url = new URL(parent.location.href);
+          url.hash = 'duel=' + id + '.' + secret;
+          this.callbacks.onInvite?.(url.href);
+        } else {
+          session.timer = setTimeout(() => fail(TIMEOUT), 30000);
+          const link = peer.connect(invite[1], {label:LABEL, reliable:true, serialization:'binary'});
+          if (!link) return fail(EXPIRED);
+          this._watch(session, link);
+        }
+      });
+      peer.on('call', call => call.close());
+      peer.on('connection', link => {
+        if (this.session !== session || !session.host || session.link || session.pending.size >= 4 ||
+            link.label !== LABEL || !link.reliable || link.serialization !== 'binary' ||
+            !/^[0-9a-f]{32}$/.test(link.peer)) return link.close();
+        this._watch(session, link);
+      });
+      peer.on('error', error => {
+        // A failed candidate must not terminate the host's invitation or an existing game.
+        if (session.link) return;
+        if (error.type === 'peer-unavailable' || error.type === 'webrtc') {
+          if (!session.host) fail(error.type === 'peer-unavailable' ? EXPIRED : TIMEOUT);
+          return;
+        }
+        fail(error.type === 'browser-incompatible' ? 'This browser does not support online duels.' : NETWORK);
+      });
+      peer.on('disconnected', () => { if (!session.link) fail(NETWORK); });
+      peer.on('close', () => fail(session.link ? LOST : NETWORK));
+    }
+
+    _watch(session, link) {
+      const current = () => this.session === session && session.pending.has(link);
+      const closed = (reason = EXPIRED) => {
+        if (!session.pending.delete(link)) return;
+        clearTimeout(timer);
+        clearTimeout(disconnected);
+        link.close();
+        if (session.link === link) this._fail(session, LOST);
+        else if (!session.host) this._fail(session, reason);
+      };
+      let disconnected;
+      const timer = setTimeout(() => closed(TIMEOUT), 30000);
+      session.pending.set(link, closed);
+      link.on('close', () => closed());
+      link.on('error', () => closed(TIMEOUT));
+      link.on('iceStateChanged', state => {
+        clearTimeout(disconnected);
+        if (state === 'disconnected') disconnected = setTimeout(() => closed(TIMEOUT), 18000);
+      });
+
+      // The secret stays in the URL fragment. Prove possession in both directions
+      // on the ordered RTC channel, never in the signalling server's metadata.
+      const hostId = session.host ? session.peer.id : link.peer;
+      const guestId = session.host ? link.peer : session.peer.id;
+      const proof = role => new TextEncoder().encode([LABEL,hostId,guestId,link.connectionId,role].join('/'));
+      const sign = async role => crypto.subtle.sign('HMAC', session.key, proof(role));
+      if (!session.host) link.on('open', async () => {
+        try {
+          const mac = await sign('guest');
+          if (current()) link.send(mac);
+        } catch { closed(BAD_LINK); }
+      });
+
+      const receive = async data => {
+        if (!current()) return;
+        if (session.link === link) {
+          if (typeof data !== 'string' || data.length > MAX_MESSAGE) return closed();
+          const msg = JSON.parse(data);
+          if (!msg || typeof msg !== 'object') return closed();
+          this.callbacks.onData?.(msg);
+          return;
+        }
+        if (!(data instanceof ArrayBuffer) || data.byteLength !== 32) return closed(BAD_LINK);
+        const valid = await crypto.subtle.verify('HMAC', session.key, data,
+          proof(session.host ? 'guest' : 'host'));
+        if (!valid) return closed(BAD_LINK);
+        const reply = session.host ? await sign('host') : null;
+        if (!current() || session.link || !link.open) return closed();
+        session.link = link;
+        clearTimeout(timer);
+        clearTimeout(session.timer);
+        for (const [other, stop] of session.pending) if (other !== link) stop();
+        if (reply) link.send(reply);
+        // Release the public rendezvous ID. PeerJS leaves the RTC channel alive.
+        session.peer.disconnect();
+        if (current()) this.callbacks.onOpen?.();
+      };
+      // The first game state can arrive while Web Crypto is checking the reply.
+      let queue = Promise.resolve();
+      link.on('data', data => {
+        queue = queue.then(() => receive(data)).catch(() => closed());
+      });
+    }
+
+    send(obj) {
+      const session = this.session;
+      if (!session?.link?.open || !obj || typeof obj !== 'object') return false;
+      try {
+        const data = JSON.stringify(obj);
+        if (data.length > MAX_MESSAGE) throw new RangeError();
+        session.link.send(data);
+        return session.link.open;
+      } catch {
+        this._fail(session, 'Cannot send the game state. Please start a new duel.');
+        return false;
+      }
+    }
+
+    _fail(session, reason) {
+      if (this.session !== session) return;
+      this.close();
+      this.callbacks.onClose?.(reason);
+    }
+
+    close() {
+      const session = this.session;
+      this.session = null;
+      if (!session) return;
+      clearTimeout(session.timer);
+      for (const stop of session.pending.values()) stop();
+      session.peer?.destroy();
+    }
+  };
+})();
+
+// Home and invite controls share the existing menu's action dispatcher.
+function duelGuest563(){
+ try { return window.parent.location.hash.startsWith('#duel='); }
+ catch { return false; }
+}
+
+function duelPlayMarkup563(playButtonHtml){
+ const guest=duelGuest563();
+ const duel=button('duelPlay563',ic('melee12')+'<span>'+(guest?'JOIN 1v1':'1 vs 1')+'</span>',
+   guest?'joining563':'','id="duelPlay" type="button" aria-haspopup="dialog"');
+ return '<div class="duelActions563">'+playButtonHtml+duel+'</div>';
+}
+
+function refreshDuelPlay563(){
+ const control=document.getElementById('duelPlay');
+ if(!control)return;
+ const guest=duelGuest563();
+ control.classList.toggle('joining563',guest);
+ control.querySelector('span').textContent=guest?'JOIN 1v1':'1 vs 1';
+}
+try { window.parent.addEventListener('hashchange',refreshDuelPlay563); } catch {}
+
+function startHomeDuel563(){
+ const deck=homeDeckEntries[homeDeckIndex];
+ if(home.hidden||!deck||!Fable.legal(deck.cards,deck.f))return;
+ homeDeckSelect(homeDeckIndex);
+ homeDeckPicker(false);
+ openDuel563(duelGuest563());
+}
+
+function duelDialog563(mode,invite=''){
+ const messages={
+   opening:['Friendly Duel','Creating your invite…'],
+   invite:['Invite a Friend','Send this link to your friend and keep the game open.'],
+   joining:['Friendly Duel','Connecting to your friend…'],
+   redraw:['Redraw Complete','Waiting for your friend to finish redrawing…'],
+   round:['Round Complete','Waiting for your friend to start the next round…'],
+   error:['Duel Unavailable',invite]
+ };
+ const [heading,message]=messages[mode];
+ const link=mode==='invite';
+ const leaving=mode==='redraw'||mode==='round';
+ const share=link && typeof navigator.share==='function';
+ const body='<p class="duelMessage563"></p>'+
+   (link?'<input id="duelLink" type="text" aria-label="Duel invite link" readonly spellcheck="false" autocomplete="off" inputmode="none">'+
+     '<p id="duelFeedback" role="status">Waiting for your friend…</p>':'')+
+   '<div class="duelButtons563">'+
+   (link?'<button type="button" class="menuChoice primary" id="duelCopy">COPY LINK</button>':'')+
+   (share?'<button type="button" class="menuChoice" id="duelShare">SHARE</button>':'')+
+   button('duelCancel563',leaving?'LEAVE MATCH':mode==='error'?'CLOSE':'CANCEL','menuChoice','type="button"')+
+   '</div>';
+ show('duel',ic('melee12')+heading,body,'simpleDialog duelDialog563',true);
+ dlg.querySelector('.duelMessage563').textContent=message;
+ if(link){
+   const field=dlg.querySelector('#duelLink');
+   field.value=invite;
+   field.scrollLeft=0;
+   dlg.querySelector('#duelCopy').focus({preventScroll:true});
+ }
+}
+
+// These handlers stay on the dialog while show() replaces its content.
+dlg.addEventListener('click',async event=>{
+ if(!dlg.classList.contains('duelDialog563'))return;
+ const field=dlg.querySelector('#duelLink');
+ if(!field)return;
+ if(event.target===field){field.select();return;}
+ const action=event.target.closest('button');
+ if(!action)return;
+ const feedback=dlg.querySelector('#duelFeedback');
+ if(action.id==='duelShare'){
+   try {
+     await navigator.share({title:'FIABAM',text:'Join my FIABAM duel.',url:field.value});
+   }catch(error){
+     if(error.name!=='AbortError')feedback.textContent='Sharing is unavailable. Use COPY LINK instead.';
+   }
+ }else if(action.id==='duelCopy'){
+   let copied=false;
+   try {
+     await navigator.clipboard.writeText(field.value);
+     copied=true;
+   }catch {
+     if(!field.isConnected)return;
+     field.focus({preventScroll:true});
+     field.select();
+     try { copied=document.execCommand('copy'); } catch {}
+   }
+   feedback.textContent=copied?'Link copied. Waiting for your friend…':'Link selected. Copy it to send your invite.';
+ }
+});
+
+// Private test games. Each browser controls seat 0. Only the acting player
+// resolves a move and its random effects. The host deals and shuffles.
+let duel563=null;
+function checkDuel563(ok){if(!ok)throw Error('Incompatible game data');}
+const knownCard563=id=>typeof id==='string'&&Object.prototype.hasOwnProperty.call(C,id);
+function checkDeck563(d){
+ checkDuel563(d&&[0,2,3,5].includes(d.f)&&Array.isArray(d.cards)&&d.cards.length===25&&d.cards.every(knownCard563)&&Fable.legal(d.cards,d.f));
+}
+function checkDuelPacket563(msg){
+ let left=85000;
+ function visit(x,depth){
+   checkDuel563(depth<42&&--left>0);
+   if(x==null||typeof x==='boolean'||Number.isFinite(x))return;
+   if(typeof x==='string'){checkDuel563(x.length<8192&&!/[<>"\x00]/.test(x));return;}
+   checkDuel563(typeof x==='object');
+   for(const k of Object.keys(x)){
+     checkDuel563(!['constructor','prototype','__proto__'].includes(k)&&!/[<>"'\x00]/.test(k));
+     visit(x[k],depth+1);
+   }
+ }
+ visit(msg,0);checkDuel563(msg?.v===1);
+}
+function checkDuelGame563(x){
+ checkDuel563(x&&[1,2,3].includes(x.round)&&[0,1].includes(x.turn)&&[0,1].includes(x.first)&&['play','between','end'].includes(x.status)
+   &&Array.isArray(x.sides)&&x.sides.length===2&&Number.isInteger(x.turnSerial)&&Array.isArray(x.results)&&Array.isArray(x.log));
+ for(const [p,s] of x.sides.entries()){
+   checkDeck563({f:s.f,cards:s.startingDeck});
+   for(const zone of [s.deck,s.hand,s.bin])checkDuel563(Array.isArray(zone)&&zone.every(knownCard563));
+   checkDuel563(Array.isArray(s.rows)&&s.rows.length===2&&s.rows.every(row=>Array.isArray(row)&&row.every(u=>u.p===p&&knownCard563(u.id)&&Number.isInteger(u.uid))));
+ }
+ for(const a of x.log)checkDuel563(typeof a.msg==='string'&&(!a.cardId||knownCard563(a.cardId))&&(!a.targetId||knownCard563(a.targetId)));
+ if(x.choice)checkDuel563(x.choice.kind==='bc:redirect'&&x.choice.p===0&&Array.isArray(x.choice.options));
+}
+function dropDuel563(){
+ const d=duel563;
+ if(!d)return;
+ duel563=null;d.channel.close();
+ if(d.started){g=null;redrawHidden=redrawBusy=false;bcUI434=null;bcCannon434=null;returnScreen='';}
+}
+function cancelDuel563(reason){
+ const wasPlaying=duel563?.started;
+ dropDuel563();
+ if(wasPlaying)showHome();else closeModal(false);
+ if(reason)duelDialog563('error',reason);
+}
+function sendDuel563(kind,body={}){
+ const d=duel563;
+ if(!d)return false;
+ const ok=d.channel.send({v:1,kind,...body});
+ if(!ok&&d===duel563)cancelDuel563('Connection interrupted. Please create a new invite.');
+ return ok;
+}
+function openDuel563(guest){
+ if(duel563||home.hidden)return;
+ const item=homeDeckEntries[homeDeckIndex];
+ if(!item||!Fable.legal(item.cards,item.f))return;
+ const d=duel563={host:!guest,local:{f:item.f,cards:item.cards.slice()},phase:'link',rev:0,started:false,mine:false};
+ d.channel=new DuelChannel({
+   onInvite:url=>{if(duel563===d)duelDialog563('invite',url);},
+   onOpen:()=>{
+     if(duel563!==d)return;
+     d.phase='deal';duelDialog563('joining');
+     if(!d.host)sendDuel563('deck',{deck:d.local});
+   },
+   onData:msg=>{
+     if(duel563!==d)return;
+     try{checkDuelPacket563(msg);receiveDuel563(d,msg);}
+     catch(error){console.warn('Invalid duel message',error);cancelDuel563('Both players should reopen the game and use a new invite.');}
+   },
+   onClose:why=>{
+     if(duel563!==d||d.started&&g?.status==='end')return;
+     cancelDuel563(why);
+   }
+ });
+ duelDialog563(guest?'joining':'opening');
+ if(guest)d.channel.join(parent.location.hash);else d.channel.host();
+}
+function launchDuel563(d,state){
+ d.phase='mulligan';d.started=true;d.slots=null;d.sent=false;
+ if(!d.host){
+   try{const u=new URL(parent.location.href);u.hash='';parent.history.replaceState(parent.history.state,'',u.href);refreshDuelPlay563();}catch{}
+ }
+ config={f:d.local.f,difficulty:1,opponent:state.sides[1].f};
+ buildMode=false;newGame(d.local.cards,state);
+}
+function receiveDuel563(d,m){
+ switch(m.kind){
+ case 'deck':{
+   checkDuel563(d.host&&d.phase==='deal');checkDeck563(m.deck);
+   const state=startDuelState(d.local.f,d.local.cards,m.deck.f,m.deck.cards);
+ state.friendlyDuel=true;
+   if(sendDuel563('deal',{state:flipDuelState(state)}))launchDuel563(d,state);
+   break;
+ }
+ case 'deal':
+   checkDuel563(!d.host&&d.phase==='deal');checkDuelGame563(m.state);
+   checkDuel563(m.state.round===1&&m.state.sides[0].f===d.local.f&&m.state.sides[0].startingDeck.join()===d.local.cards.join());
+   launchDuel563(d,m.state);break;
+ case 'slots':
+   checkDuel563(d.host&&d.phase==='mulligan'&&!d.slots&&g.round===m.round&&Array.isArray(m.slots)&&m.slots.length<=2&&m.slots.every(Number.isInteger));
+   d.slots=m.slots;combineRedraw563(d);break;
+ case 'ready':
+   checkDuel563(!d.host&&d.phase==='mulligan'&&d.sent);checkDuelGame563(m.state);
+   checkDuel563(m.state.round===g.round&&!m.state.redrawing&&m.state.sides[0].hand.join()===g.sides[0].hand.join());
+   beginDuelTurn563(d,m.state);break;
+ case 'move':
+   checkDuel563(d.phase==='play'&&!d.mine&&m.rev===d.rev+1);
+   checkDuelGame563(m.state);
+   checkDuel563(m.state.round===g.round&&m.state.turnSerial>=g.turnSerial);
+   d.rev=m.rev;receiveMove563(d,m);break;
+ case 'next':
+   checkDuel563(d.host&&d.phase==='between'&&m.round===g.round);
+   d.remoteNext=true;dealNext563(d);break;
+ case 'round':
+   checkDuel563(!d.host&&d.phase==='between'&&d.localNext);checkDuelGame563(m.state);
+   checkDuel563(m.state.round===g.round+1);enterRound563(d,m.state);break;
+ default:checkDuel563(false);
+ }
+}
+function confirmDuelRedraw563(d){
+ if(!g?.redrawing||redrawBusy||d.sent||d.phase!=='mulligan')return;
+ d.sent=true;redrawHidden=false;returnScreen='';sel=null;
+ duelDialog563('redraw');
+ if(!d.host)sendDuel563('slots',{round:g.round,slots:g.redrawing[0].slots.slice()});
+ else combineRedraw563(d);
+}
+function combineRedraw563(d){
+ if(!d.sent||!d.slots)return;
+ // The host's own redraws are already applied. Replay only the guest's choices.
+ for(const i of d.slots)if(!Fable.redrawOne(g,1,i))return cancelDuel563('Invalid redraw. Start a new duel.');
+ if(!Fable.finishRedraw(g))return cancelDuel563('Could not complete the redraw.');
+ if(sendDuel563('ready',{state:flipDuelState(g)}))beginDuelTurn563(d,g);
+}
+function beginDuelTurn563(d,state){
+ g=state;d.phase='play';d.mine=g.turn===0;d.changed=false;d.localNext=d.remoteNext=false;
+ closeModal(false);sel=null;render();chime('swap');schedule();
+}
+function sendMove563(force=false){
+ const d=duel563;
+ if(!d?.mine||d.phase!=='play'||(!d.changed&&!force))return;
+ d.changed=false;d.phase=g.status;d.mine=g.status==='play'&&(g.choice?g.choice.p:g.turn)===0;
+ const remaining=turnClock.match===g&&turnClock.serial===g.turnSerial?turnClock.remaining:TURN_LIMIT_MS;
+ sendDuel563('move',{rev:++d.rev,state:flipDuelState(g),remaining});
+}
+function receiveMove563(d,m){
+ const previous=g,wasTurn=g.turnSerial,units=new Map([0,1].flatMap(p=>all(g,p).map(u=>[u.uid,u.power])));
+ clearTimeout(actionTimer);clearAim();hideTip();lastMove=null;sel=null;
+ if(bannerGate401?.match===previous){bannerGate401=null;stage.inert=false;}
+ // Preserve the match identity for clock and announcement keys.
+ for(const key of Object.keys(g))if(!Object.prototype.hasOwnProperty.call(m.state,key))delete g[key];
+ Object.assign(g,m.state);
+ d.phase=g.status;d.mine=g.status==='play'&&(g.choice?g.choice.p:g.turn)===0;d.changed=false;
+ if(dlg.open&&(g.status!=='play'||g.choice))closeModal(false);
+ if(wasTurn===g.turnSerial&&Number.isFinite(m.remaining)&&!d.mine)
+   turnClock={match:g,serial:g.turnSerial,remaining:Math.min(TURN_LIMIT_MS,Math.max(0,m.remaining)),last:performance.now()};
+ render();
+ if(!reduced.matches){
+   for(const u of [...all(g,0),...all(g,1)]){
+     const node=$('[data-u="'+u.uid+'"]');if(!node)continue;
+     if(!units.has(u.uid))node.animate([{opacity:0,translate:'0 -12px'},{opacity:1,translate:'0 0'}],240);
+     else if(units.get(u.uid)!==u.power)node.animate([{filter:'brightness(1.7)'},{filter:'brightness(1)'}],290);
+   }
+ }
+ if(g.choice){seaPrompt();return;}
+ schedule();
+}
+function nextDuelRound563(d){
+ if(d.localNext||d.phase!=='between')return;
+ d.localNext=true;
+ if(d.host&&d.remoteNext){dealNext563(d);return;}
+ duelDialog563('round');
+ if(!d.host)sendDuel563('next',{round:g.round});
+}
+function dealNext563(d){
+ if(!d.remoteNext||!d.localNext)return;
+ const state=JSON.parse(JSON.stringify(g));Fable.advance(state);
+ if(sendDuel563('round',{state:flipDuelState(state)}))enterRound563(d,state);
+}
+function enterRound563(d,state){
+ const prev=[handPoses(0),handPoses(1)];
+ d.phase='mulligan';d.sent=false;d.slots=null;d.mine=false;
+ g=state;lastMove=null;closeModal(false);sel=null;render();chime('swap');
+ afterDraws(dealHands(prev),openRoundRedraw);
+}
+
+ const tool=(act,id,label)=>button(act,ic(id),'round',`aria-label="${label}" data-hint="${label}"`);
 const stars=(n,passed=false)=>`<div class="stars" aria-label="${n} stars${passed?' · PASS':''}">${ic('star',n>0?'won':'')}${ic('star',n>1?'won':'')}${passed?'<span class="passed passByStars">PASS</span>':''}</div>`;
 const spark=ic('spark');
 const saves={read(k,def){try{return JSON.parse(localStorage.getItem('fiabam.lab.sfondo358.'+k)??localStorage.getItem('fiabam.lab.sfondo358.compat.'+k))??def}catch{return def}},put(k,v){try{localStorage.setItem('fiabam.lab.sfondo358.'+k,JSON.stringify(v));return true}catch{return false}}};
@@ -7109,7 +7614,8 @@ function bcTimeoutIndex434(job){
 function seaPrompt(index){
  const job=seaJob();if(!job)return;
  if(job.kind?.startsWith('bc:')){
-   if(job.p===1){completeSeaChoice(Fable.bcAIChoice(g,true));return;}
+   if(duel563&&job.p===1){sendMove563(true);return;}
+ if(job.p===1){completeSeaChoice(Fable.bcAIChoice(g,true));return;}
    if(index!=null){completeSeaChoice(index);return;}
    bcSeaPrompt434(job);return;
  }
@@ -7751,6 +8257,7 @@ function completeSeaChoice(index,target){
  const prior=all(g,0).concat(all(g,1)).map(x=>({...x,b:unitRect(x.uid),el:$('[data-u="'+x.uid+'"]')}));prior.arrivalSeq=g.seq;
  const prev=[total(g,0),total(g,1)],prevHP=g.sides.map(s=>s.hp),start=unitRect(job.kind==='bc:redirect'?job.attacker:job.uid)||((job.kind?.startsWith('bc:')&&job.p===0)?rect('#pendingSpecial:not([hidden]) .card'):null);g.visualDamage=[];
  beginHandFX();if(job.kind?.startsWith('bc:'))g.visualSequence={kind:'general',events:[],groups:[],batch:0};if(!Fable.resolveChoice(g,index,target)){handFXState=null;g.visualSequence=null;return false;}
+ if(duel563)duel563.changed=true;
  const seq=g.visualSequence;g.visualSequence=null;
  if(dlg.open)closeModal(false);
  if(bcUI434?.job===job)bcUI434=null;sel=null;
@@ -9870,6 +10377,7 @@ function resolveAction(m,automatic,visualStart,prepared){
  g.visualSequence=!m||kind==='scatter'||m?.mode==='attack'||m?.mode==='play'||m?.mode==='order'||m?.mode==='leader'&&m.id==='m0'?{kind,events:[],groups:[],batch:0}:null;
  if(m){g.deferExcalibur=true;const ok=prepared?(delete g.followup,Object.assign(g,prepared),true):Fable.apply(g,m);g.deferExcalibur=false;if(!ok){handFXState=null;firingSpecial=null;g.visualSequence=null;render();schedule();return}chime(m.mode==='discard'?'swap':m.mode==='attack'?'foe':m.mode==='play'?p?'foe':'play':'order')}
  else {Fable.pass(g,automatic);chime('pass')}
+ if(duel563)duel563.changed=true;
  if(firstLeap555&&g.sides[p].foolOffers?.length===3)m={...m,leapRose555:true};
  holdCooldown(m);
  if(m?.mode==='play'&&m.id==='bc18'&&m.t&&!find(g,m.t)){
@@ -9881,7 +10389,7 @@ function resolveAction(m,automatic,visualStart,prepared){
      handFXState.before[p].push(slot);
    }
  }
- if(m&&g.log[0]&&g.log[0]!==oldLog){if(!(p===1&&m.mode==='play'&&C[m.id]?.tags?.includes('Trap')))g.log[0].cardId=m.id;g.log[0].targetId=(m.t&&find(g,m.t)?.trapFaceDown&&find(g,m.t)?.p===1)?null:targetId;}
+ if(m&&g.log[0]&&g.log[0]!==oldLog){if(!((p===1||duel563)&&m.mode==='play'&&C[m.id]?.tags?.includes('Trap')))g.log[0].cardId=m.id;g.log[0].targetId=(m.t&&find(g,m.t)?.trapFaceDown&&find(g,m.t)?.p===1)?null:targetId;}
  if(g.pendingExcalibur?.length||g.pendingKraken)g.resolvingExcalibur=true;
  const seq=g.visualSequence;g.visualSequence=null;
  const hourglass471=takeHourglass471(g);
@@ -11328,6 +11836,7 @@ function endTurnAction(returnedPending=false){
  beginHandFX();g.visualDamage=[];
  const seq=g.visualSequence={kind:'general',events:[],groups:[],batch:0};
  if(!Fable.endTurn(g,returnedPending)){handFXState=null;g.visualSequence=null;return;}
+ if(duel563)duel563.changed=true;
  g.visualSequence=null;chime('tap');
  const hourglass471=takeHourglass471(g);
  if(hourglass471.length)return presentTimedHourglass535(g,hourglass471,prior,()=>presentTurnBoard535(prior,p,null));
@@ -11556,6 +12065,7 @@ function schedule(){
  if(scheduleBlocked401()||bannerGate401)return;
  revealResolvedOrders(g);
  if(Fable.completeKO(g)){render();syncTurnClock();}
+ if(duel563){sendMove563();if(!g)return;}
  if(g.status!=='play'||turnBannerPending401()){
    const token={match:g,round:g.round,serial:g.turnSerial,status:g.status};
    bannerGate401=token;stage.inert=true;syncTurnClock();
@@ -11587,7 +12097,8 @@ function scheduleReady401(){
  if(g.status!=='play'){
     if(activeResultScene)return;const match=g;actionTimer=setTimeout(()=>{if(g===match&&!dlg.open)presentResult(match)},Math.max(decisiveResult(g)?1200:465,heroFXRemaining()+60));
  }else if(g.turn===1){
-    actionTimer=setTimeout(announceComputer,Math.max(lastMove?.mode==='attack'?480:1100,heroFXRemaining()+35));
+    if(duel563)return;
+ actionTimer=setTimeout(announceComputer,Math.max(lastMove?.mode==='attack'?480:1100,heroFXRemaining()+35));
  }else if(g.sides[0].rapunzelPending&&!sel&&!pendingPlay){
      const match=g;actionTimer=setTimeout(()=>{if(g===match&&!dlg.open&&human()&&g.sides[0].rapunzelPending&&!sel&&!pendingPlay){const list=moves(g,0,'play');if(list.length)openRecruit(list);else{g.sides[0].rapunzelPending=false;delete g.sides[0].aureliaSourceUid;g.sides[0].played=true;render();schedule();}}},reduced.matches?0:450);
  }else if(Fable.mustPass(g,0)){
@@ -11602,6 +12113,7 @@ let decisionClock=null,decisionView=null;
 // A decision is tied to a game, round and action, not the current dialog. Inspecting a
 // card, hiding the mulligan or selecting the next target cannot buy a new deadline.
 function decisionContext(){
+ if(duel563&&(duel563.sent&&g?.redrawing||!g?.redrawing&&!duel563.mine))return null;
  if(!g||stage.hidden||g.initiativePending)return null;
  if(g.redrawing)return {kind:'mulligan',key:'mulligan:'+g.round,limit:MULLIGAN_LIMIT_MS,label:'MULLIGAN'};
  if(g.status!=='play'||(g.turn!==0&&g.choice?.p!==0)||(g.sides[0].passed&&g.choice?.p!==0))return null;
@@ -11663,7 +12175,7 @@ function paintDecisionClock(){
 function pauseTurnClock(){
  // The explicit pause menu is intentional. Card inspection, collections and choice
  // dialogs are not a free pause; the normal 60-second turn still runs there.
- const pauseMenu=dlg.open&&['menu','settings','rules'].includes(screen)&&!decisionContext();
+ const pauseMenu=!duel563&&dlg.open&&['menu','settings','rules'].includes(screen)&&!decisionContext();
  return !!(confirmedSpecial||stage.inert||pendingPlay?.landing||!g||g.resolvingExcalibur||g.status!=='play'||stage.hidden||pauseMenu||g.initiativePending||g.redrawing);
 }
 function paintTurnClock(){
@@ -11758,6 +12270,7 @@ function expireDecision(d,wholeTurn=false){
  redrawSelect();schedule();return true;
 }
 function expireTurn(){
+ if(duel563&&(!duel563.mine||g?.turn!==0))return;
  if(pauseTurnClock())return;
  if(decisionView?.kind==='choice'&&!decisionView.fired){expireDecision(decisionView,true);return;}
  // If the player opened an ordinary inspection or pile view, close it on the deadline.
@@ -11801,14 +12314,14 @@ function initiativeIntro(dealt){
    },1700);
  },250);
 }
-function newGame(source=null){
+function newGame(source=null,initialState=null){
  clearHiddenChoice401();bannerGate401=null;
  handFXState=null;resetFlights();stage.inert=false;stage.classList.remove('initiativeReveal');
  clearSpecial();
  clearTimeout(actionTimer);resetReveal();pendingPlay=null;monsterPickState=null;sel=null;lastMove=null;fx.replaceChildren();notice.hidden=true;
  scoreBreakdownOpen=[false,false];syncScoreBreakdown();
  activeDeck=(source||activeDeck||Fable.presets[config.f]).slice();
- g=Fable.start(config.f,activeDeck,config.difficulty,config.opponent);g.initiativePending=true;
+ g=initialState||Fable.start(config.f,activeDeck,config.difficulty,config.opponent);g.initiativePending=true;
  stage.hidden=false;home.hidden=true;$('#chronicle').hidden=true;
  closeModal(false);render();stage.inert=true;initiativeIntro(dealHands());
 }
@@ -12476,6 +12989,7 @@ function closeModal(resume=true){
  if(dlg.open)dlg.close();document.body.classList.remove('deckFlowActive');screen='';returnScreen='';if(!home.hidden&&stage.hidden)refreshHomeDeckPicker();if(resume&&!hiddenChoice401)schedule();
 }
 function back(){
+ if(screen==='duel'){cancelDuel563();return;}
  if(screen==='monsterPick'){cancelSelection();return;}
  if(screen==='recruit'&&pendingPlay?.spell){cancelSelection();return;}
  if(screen==="seaChoice"&&pendingPlay){cancelSelection();return;}
@@ -12632,7 +13146,7 @@ function rules(){
 function drawChronicle(){
  const panel=$('#chronicle');if(!g||panel.hidden)return;
  const entries=g.log.filter(a=>a.cardId||!a.msg.startsWith('Ends the turn.'));const previousScroll=panel.querySelector('.chronicleList')?.scrollTop||0;
- panel.innerHTML=`<div class="chronicleTop"><strong>MATCH LOG</strong>${button('closeLog',ic('close'),'round','aria-label="Close match log"')}</div><div class="chronicleList">${entries.map(a=>`<div class="chronicleEntry ${a.p<0?'neutral':a.p===g.first?'blue':'red'}">${a.cardId&&C[a.cardId]?card(a.cardId,'historyCard',`data-history="${a.cardId}"`):''}<div><small>R${a.round} · ${a.p<0?'Narrator':title(g,a.p)}</small><p>${a.msg}</p>${a.outcome?`<small>${a.outcome}</small>`:''}</div>${a.targetId&&C[a.targetId]?card(a.targetId,'historyTarget',`data-history="${a.targetId}"`):''}</div>`).join('')}</div>`;
+ panel.innerHTML=`<div class="chronicleTop"><strong>MATCH LOG</strong>${button('closeLog',ic('close'),'round','aria-label="Close match log"')}</div><div class="chronicleList">${entries.map(a=>`<div class="chronicleEntry ${a.p<0?'neutral':a.p===g.first?'blue':'red'}">${a.cardId&&C[a.cardId]?card(a.cardId,'historyCard',`data-history="${a.cardId}"`):''}<div><small>R${a.round} · ${a.p<0?'Narrator':title(g,a.p)}</small><p>${safeDeckName(a.msg)}</p>${a.outcome?`<small>${safeDeckName(a.outcome)}</small>`:''}</div>${a.targetId&&C[a.targetId]?card(a.targetId,'historyTarget',`data-history="${a.targetId}"`):''}</div>`).join('')}</div>`;
 }
 function logBook(){
  if(!g||stage.hidden)return;
@@ -12885,7 +13399,7 @@ let redrawHidden=false,redrawBusy=false;
 function openRoundRedraw(){
  if(!Fable.beginRedraw(g)){schedule();return}
  redrawHidden=false;redrawBusy=false;
- Fable.aiRedraw(g,1);
+ if(!duel563)Fable.aiRedraw(g,1);
  if(!g.redrawing[0].remaining){confirmSwap();return}
  swap();
 }
@@ -12919,7 +13433,7 @@ function redrawCard(i){
 function results(playSound=true){
  const end=g.status==='end',r=g.results.at(-1),winner=end?g.finish.winner:r.winner;
  if(playSound)chime(winner===1?'loss':winner===0?'win':'tap');
- const controls=end?'<div class="liveRecapControls395"><div class="group">'+button('home','Main menu')+button('setup','Change deck')+button('start','Rematch','goldbtn')+'</div></div>':'';
+ const controls=end?'<div class="liveRecapControls395"><div class="group">'+button('home','Main menu')+(duel563?'':button('setup','Change deck')+button('start','Rematch','goldbtn'))+'</div></div>':'';
  show('results','',end?recapFinal395(g,controls):recapRound395(g,controls),'liveRecap395 '+(end?'liveFinal395':'liveRound395'),true);
  fitRibbon395(dlg);
  if(!end){
@@ -13125,17 +13639,21 @@ function updateEditor(){
  fitStudioDeck447();
 }
 function confirmSwap(){
+ if(duel563)return confirmDuelRedraw563(duel563);
  if(!g?.redrawing||redrawBusy||!Fable.finishRedraw(g))return;
  redrawHidden=false;sel=null;closeModal(false);render();chime('swap');schedule();
 }
 function advanceRound(){
  if(!g||g.status!=='between')return;
+ if(duel563)return nextDuelRound563(duel563);
  const prev=[handPoses(0),handPoses(1)];
  Fable.advance(g);lastMove=null;closeModal(false);sel=null;render();chime('swap');
  afterDraws(dealHands(prev),openRoundRedraw);
 }
 
 function commands(act){
+ if(act==='duelCancel563'){cancelDuel563();return;}
+ if(act==='duelPlay563'){startHomeDuel563();return;}
  if(act==='deck1')return;
  if(g?.initiativePending&&!stage.hidden)return;
  if(hiddenChoice401&&!['close','back','inspectPrev','inspectNext','showChoice401'].includes(act)&&!/^(deck|bin)[01]$/.test(act))return;
@@ -13249,6 +13767,7 @@ function resetReveal(forget=true){
  if(forget)pendingReply=null;
 }
 function announceComputer(){
+ if(duel563)return;
  if(confirmedSpecial||pendingPlay||stage.inert||stage.hidden||dlg.open||!g||g.turn!==1||g.status!=='play')return;
  const m=pendingReply||Fable.ai(g);
  if(m?.mode==='pass'){resetReveal();action(null);return;}
@@ -13666,7 +14185,7 @@ function deckTileInfo399(f,d){
  return {hero,leaderName:C[hero].name,leaderSrc,stats};
 }
 function homeDeckMarkup(){
- return button('homePlay387','PLAY','titleButton featured','id="labPlay" type="button"')+
+ return duelPlayMarkup563(button('homePlay387','PLAY','titleButton featured','id="labPlay" type="button"'))+
  '<div class="labDeckDock"><button type="button" class="labDeckSelect homeDeckTile399" id="labSelect" aria-haspopup="true" aria-expanded="false" aria-controls="labPicker"><span class="homeDeckCover399" id="homeDeckCover399"><img class="homeDeckPortrait399" id="labDeckThumb" alt="" draggable="false"></span><span class="homeDeckCopy399"><strong class="labDeckName" id="labDeckName"></strong><span class="homeDeckLeader399" id="homeDeckLeader399"></span><span class="homeDeckStats399" id="homeDeckStats399"></span></span><span class="labDown" aria-hidden="true">‹</span></button><div class="labDeckPicker" id="labPicker" inert aria-hidden="true"><div class="labPickerBody"><ul class="labDeckList" id="labDeckList"></ul></div></div></div>'+
  button('build','DECK BUILDER','titleButton','id="labBuilder" type="button"');
 }
@@ -13730,6 +14249,7 @@ home.addEventListener('click',e=>{
 home.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#labSelect')?.getAttribute('aria-expanded')==='true'){e.preventDefault();e.stopPropagation();homeDeckPicker(false,true);}});
 
 function showHome(){
+ dropDuel563();
  clearHiddenChoice401();bannerGate401=null;
  rowVisualHold=null;resetFlights();stage.inert=false;stage.classList.remove('initiativeReveal');
  clearSpecial();
@@ -17165,6 +17685,74 @@ body #modal.inspect::backdrop,body.deckFlowActive #modal.inspect::backdrop{
  #modal.inspect:not(.leaderInspect407) .decisionClockModal{width:30%;margin-left:7%;margin-right:0}
  #modal.inspect:not(.leaderInspect407)>.exit{position:sticky;float:right;top:7px;right:9px;margin:7px 9px -48px -48px;z-index:18}
 }
+</style>
+<style>
+/* Keep the original PLAY button centred over the selected deck. */
+#home .duelActions563 {
+  position:relative;display:grid;grid-area:1/1;justify-self:center;
+  width:min(100%,calc(var(--fiabam-control-h437)*2.45));
+}
+#home #duelPlay {
+  position:absolute;right:calc(100% + clamp(6px,1vw,15px));top:0;width:100%;height:100%;
+  gap:.28em;color:#ffedc3;white-space:nowrap;
+  font:700 clamp(13px,calc(.4 * var(--fiabam-control-h437)),27px)/1 var(--show);
+  background:var(--fiabam-builder437) center/100% 100% no-repeat;
+  filter:drop-shadow(0 2px 2px #190e0ba0);
+  transition:filter .15s,transform .15s;
+}
+#home #duelPlay .ico {font-size:1.26em;filter:drop-shadow(0 1px 1px #230d09a0)}
+#home #duelPlay.joining563 {
+  font-size:clamp(12px,calc(.33 * var(--fiabam-control-h437)),23px);
+  color:#43240f;background-image:var(--fiabam-play437);
+  filter:brightness(1.13) drop-shadow(0 0 5px #ffe599) drop-shadow(0 2px 2px #190e0ba0);
+}
+#home #duelPlay:hover {filter:brightness(1.17) drop-shadow(0 2px 3px #190e0bc0);transform:translateY(-1px)}
+#home #duelPlay:active {transform:translateY(2px)}
+@media(max-height:360px) {
+  #home #duelPlay {font-size:15px}
+  #home #duelPlay.joining563 {font-size:12px}
+}
+@media(max-height:340px),(max-width:640px) {
+  #home #duelPlay.joining563 .ico {display:none}
+}
+
+#modal.duelDialog563 {
+  width:min(550px,92vw);padding:clamp(16px,calc(4.5 * var(--app-h,1vh)),32px);
+  overflow:auto;overscroll-behavior:contain;
+}
+#modal.duelDialog563 h1 {
+  display:flex;align-items:center;justify-content:center;gap:.38em;margin:0;
+  font-size:clamp(21px,calc(5 * var(--app-h,1vh)),32px);
+}
+#modal.duelDialog563 h1 .ico {font-size:1.22em;filter:drop-shadow(0 2px 2px #110c0a99)}
+#modal.duelDialog563 p {
+  margin:.72em auto;overflow-wrap:anywhere;
+  font:700 clamp(15px,calc(3.9 * var(--app-h,1vh)),18px)/1.28 var(--body);
+}
+#modal.duelDialog563 #duelLink {
+  display:block;width:100%;min-width:0;padding:.58em .72em;
+  border:1px solid #d5ab62;border-radius:8px;
+  color:#fff5da;background:#091b27;box-shadow:inset 0 2px 4px #0006;
+  font-size:16px;text-align:left;user-select:text;-webkit-user-select:text;
+}
+#modal.duelDialog563 #duelFeedback {color:#ffd989;font-size:15px}
+#modal.duelDialog563 .duelButtons563 {
+  display:flex;align-items:center;justify-content:center;gap:8px;margin-top:12px;
+}
+#modal.duelDialog563 .menuChoice {
+  width:auto;min-width:0;min-height:44px;height:auto;flex:0 1 152px;
+  font-size:clamp(14px,2.7vw,17px);border-width:8px 10px;padding:.3em .45em;
+}
+#modal.duelDialog563 .menuChoice:only-child {flex-basis:192px}
+@media(max-height:340px) {
+  #modal.duelDialog563 p {margin:.44em auto}
+  #modal.duelDialog563 .duelButtons563 {margin-top:7px}
+}
+@media(max-width:460px) {
+  #modal.duelDialog563 .duelButtons563 {flex-direction:column}
+  #modal.duelDialog563 .menuChoice, #modal.duelDialog563 .menuChoice:only-child {width:100%;flex:auto}
+}
+
 </style>
 </body>
 </html>
