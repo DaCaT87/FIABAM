@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#061722">
-<title>Fiabam · v563</title>
+<title>Fiabam · v564</title>
 <script>
 // The game frame is the viewport. Ignore transient empty sizes during startup.
 (function () {
@@ -5972,6 +5972,188 @@ function flipDuelState(g) {
 })();
 
 // Home and invite controls share the existing menu's action dispatcher.
+// Some mobile connections block WebRTC. Keep the same invite on a secure
+// WebSocket fallback. No game state, player names or secrets on public topics.
+(()=>{
+ const Direct=window.DuelChannel;
+ const bytes=new TextEncoder(),text=new TextDecoder();
+ const nonce=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+ const LOST='Connection lost. Open the game and create a new invite.';
+ const FAILED='Could not reach your friend. Keep both games open and check the invite.';
+ let loaded;
+ function loadFallback(){
+   if(window.mqtt?.connect)return Promise.resolve();
+   return loaded??=new Promise((resolve,reject)=>{
+     const script=document.createElement('script');
+     script.src='./mqtt.min.js';script.onload=resolve;
+     script.onerror=()=>{loaded=null;script.remove();reject(Error('Connection library unavailable'));};
+     document.head.append(script);
+   });
+ }
+ class Relay {
+   constructor(callbacks){this.cb=callbacks;this.id=nonce();this.inbox=Promise.resolve();this.outbox=Promise.resolve();this.sent=0;this.seen=0;}
+   async start(host,room,secret){
+     this.host=host;
+     const prefix='fiabam/test/'+room+'/';
+     const listen=prefix+(host?'guest':'host');
+     this.dest=prefix+(host?'host':'guest');
+     this.key=await crypto.subtle.importKey('raw',bytes.encode(secret),'AES-GCM',false,['encrypt','decrypt']);
+     await loadFallback();
+     if(this.closed)return;
+     // The official public test instance. No retained messages or stored session.
+     const c=this.client=window.mqtt.connect('wss://public.cloud.shiftr.io',{
+       username:'public',password:'public',clientId:'fb'+this.id.slice(0,20),
+       clean:true,protocolVersion:4,reconnectPeriod:0,connectTimeout:12000,keepalive:25
+     });
+     const lost=()=>{if(!this.closed)this.cb.onClose(LOST)};
+     c.on('error',lost);c.on('close',lost);
+     c.on('message',(topic,payload,pkt)=>{
+       if(this.closed||pkt.retain||topic!==listen||payload.length<30||payload.length>64000)return;
+       const data=new Uint8Array(payload);
+       this.inbox=this.inbox.then(async()=>{
+         if(this.closed)return;
+         let msg;
+         try {
+           const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.subarray(0,12),additionalData:bytes.encode(topic)},this.key,data.subarray(12));
+           msg=JSON.parse(text.decode(clear));
+         }catch{return;}
+         if(this.closed||!msg||typeof msg.from!=='string'||(msg.to&&msg.to!==this.id))return;
+         if(this.remote&&msg.from!==this.remote)return;
+         this.last=Date.now();
+         if(!this.remote){
+           if(msg.what!==(host?'join':'welcome'))return;
+           this.remote=msg.from;
+           if(host)this.packet('welcome');
+           this.cb.onOpen();
+           return;
+         }
+         if(msg.what==='bye'){lost();return;}
+         if(msg.what!=='data'||!Number.isInteger(msg.n)||msg.n<=this.seen)return;
+         if(msg.n!==this.seen+1||typeof msg.data!=='string'||msg.index!==(this.count||0)){lost();return;}
+         this.buffer=(this.buffer||'')+msg.data;this.count=msg.index+1;
+         if(this.buffer.length>2097152){lost();return;}
+         if(!msg.end)return;
+         const value=JSON.parse(this.buffer);this.buffer='';this.count=0;this.seen=msg.n;
+         this.cb.onData(value);
+       }).catch(lost);
+     });
+     c.once('connect',()=>{
+       if(this.closed)return;
+       c.subscribe(listen,{qos:1},(err,granted)=>{
+         if(this.closed)return;
+         if(err||granted?.[0]?.qos===128){lost();return;}
+         if(host)this.cb.onReady();else this.packet('join');
+         this.interval=setInterval(()=>{
+           if(this.remote){
+             if(Date.now()-this.last>65000){lost();return;}
+             if(Date.now()-(this.sentAt||0)>13000)this.packet('alive');
+           }else if(!host)this.packet('join');
+         },2600);
+       });
+     });
+   }
+   packet(what,extra={}){
+     const payload=bytes.encode(JSON.stringify({from:this.id,to:this.remote,what,...extra}));
+     this.sentAt=Date.now();
+     this.outbox=this.outbox.then(async()=>{
+       const iv=crypto.getRandomValues(new Uint8Array(12));
+       const result=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:bytes.encode(this.dest)},this.key,payload);
+       const sealed=new Uint8Array(12+result.byteLength);sealed.set(iv);sealed.set(new Uint8Array(result),12);
+       if(this.client?.connected)this.client.publish(this.dest,sealed,{qos:1,retain:false});
+     }).catch(()=>{if(!this.closed)this.cb.onClose(LOST)});
+   }
+   send(value){
+     if(!this.remote||this.closed||!this.client?.connected)return false;
+     const s=JSON.stringify(value),n=++this.sent;
+     if(s.length>2097152)return false;
+     for(let i=0;i<s.length;i+=8500)this.packet('data',{n,index:i/8500,data:s.slice(i,i+8500),end:i+8500>=s.length});
+     return true;
+   }
+   close(){
+     if(this.closed)return;
+     this.closed=true;clearInterval(this.interval);
+     if(!this.client)return;
+     if(!this.remote||!this.client.connected){this.client.end(true);return;}
+     this.packet('bye');this.outbox.finally(()=>this.client.end(false));
+   }
+ }
+ // Only the host picks a route. The guest waits for the host's first frame
+ // before submitting a deck, so a late ICE response cannot deal a second game.
+ window.DuelChannel=class {
+   constructor(callbacks){this.cb=callbacks;}
+   host(){this.start(null);}
+   join(hash){this.start(hash);}
+   start(hash){
+     this.isHost=hash===null;
+     if(!window.crypto?.subtle||!window.WebSocket){this.fail('Open the secure invite in Safari or Chrome.');return;}
+     if(!this.isHost){
+       const m=/^#duel=([0-9a-f]{32})\.([0-9a-f]{32})$/.exec(hash);
+       if(!m){this.fail('Invalid invite. Ask your friend to copy the entire link.');return;}
+       this.room=m[1];this.secret=m[2];
+     }
+     this.deadline=setTimeout(()=>this.fail(this.isHost?'Your invite expired. Create a new duel.':FAILED),this.isHost?600000:39000);
+     const wire=which=>({
+       onOpen:()=>{
+         if(this.closed||this.active||!this.isHost)return;
+         if(this[which].send({link:'fiabam-564'}))this.commit(which);
+       },
+       onData:msg=>{
+         if(this.closed)return;
+         if(!this.active){
+           if(!this.isHost&&msg?.link==='fiabam-564')this.commit(which);
+         }else if(this.active===which)this.cb.onData(msg);
+       },
+       onClose:why=>{
+         if(this.closed||this.active&&this.active!==which)return;
+         if(this.active){this.fail(why);return;}
+         this[which+'Dead']=true;
+         if(this.directDead&&this.backupDead){this.fail(FAILED);return;}
+         if(which==='direct')fallback();
+       }
+     });
+     const offer=url=>{
+       if(this.invited||this.closed||this.active)return;
+       this.invited=true;this.cb.onInvite(url);
+     };
+     const fallback=()=>{
+       if(this.closed||this.active||this.backup)return;
+       if(!this.room){
+         if(!this.isHost)return;
+         this.room=nonce();this.secret=nonce();
+       }
+       const callbacks=wire('backup');
+       callbacks.onReady=()=>{
+         const url=new URL(parent.location.href);
+         url.hash='duel='+this.room+'.'+this.secret;
+         offer(url.href);
+       };
+       this.backup=new Relay(callbacks);
+       this.backup.start(this.isHost,this.room,this.secret).catch(()=>callbacks.onClose(FAILED));
+     };
+     this.direct=new Direct({...wire('direct'),onInvite:url=>{
+       if(this.closed||this.invited||this.backup)return;
+       [this.room,this.secret]=new URL(url).hash.slice(6).split('.');
+       offer(url);
+       this.alternate=setTimeout(fallback,8500);
+     }});
+     if(this.isHost)this.direct.host();
+     else{this.alternate=setTimeout(fallback,5400);this.direct.join(hash);}
+   }
+   commit(which){
+     this.active=which;clearTimeout(this.deadline);clearTimeout(this.alternate);
+     this[which==='direct'?'backup':'direct']?.close();
+     this.cb.onOpen();
+   }
+   send(msg){return !!this.active&&!this.closed&&this[this.active].send(msg);}
+   fail(reason){if(!this.closed){this.close();this.cb.onClose(reason);}}
+   close(){
+     if(this.closed)return;
+     this.closed=true;clearTimeout(this.deadline);clearTimeout(this.alternate);
+     this.backup?.close();this.direct?.close();
+   }
+ };
+})();
+
 function duelGuest563(){
  try { return window.parent.location.hash.startsWith('#duel='); }
  catch { return false; }
