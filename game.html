@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#061722">
-<title>Fiabam · v564</title>
+<title>Fiabam · v565</title>
 <script>
 // The game frame is the viewport. Ignore transient empty sizes during startup.
 (function () {
@@ -2537,6 +2537,8 @@ img{-webkit-user-drag:none}
 .leapRose555.leapRival555{z-index:8500;background:radial-gradient(ellipse at center,#17151b9e,#17151b85 55%,#16131d72);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
 .leapRose555>.back{position:absolute;height:auto;aspect-ratio:.784}
 </style>
+<link rel="preload" href="./mode-training-565.webp" as="image" fetchpriority="low">
+<link rel="preload" href="./mode-tavern-565.webp" as="image" fetchpriority="low">
 </head>
 <body><svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true"><defs><filter id="leaderTargetContour" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB"><feMorphology in="SourceAlpha" operator="dilate" radius="1.8" result="expanded"/><feComposite in="expanded" in2="SourceAlpha" operator="out" result="edge"/><feFlood flood-color="#8ce56b" result="green"/><feComposite in="green" in2="edge" operator="in" result="outline"/><feMerge><feMergeNode in="outline"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="leaderTargetContourFocus" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB"><feMorphology in="SourceAlpha" operator="dilate" radius="2.45" result="expanded"/><feComposite in="expanded" in2="SourceAlpha" operator="out" result="edge"/><feFlood flood-color="#bcf994" result="green"/><feComposite in="green" in2="edge" operator="in" result="outline"/><feMerge><feMergeNode in="outline"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs></svg>
 <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute">
@@ -6159,21 +6161,42 @@ function duelGuest563(){
  catch { return false; }
 }
 
-function duelPlayMarkup563(playButtonHtml){
+function playHomeButton(){
  const guest=duelGuest563();
- const duel=button('duelPlay563',ic('melee12')+'<span>'+(guest?'JOIN 1v1':'1 vs 1')+'</span>',
-   guest?'joining563':'','id="duelPlay" type="button" aria-haspopup="dialog"');
- return '<div class="duelActions563">'+playButtonHtml+duel+'</div>';
+ return button('homePlay387',guest?'JOIN DUEL':'PLAY','titleButton featured'+(guest?' joining':''),'id="labPlay" type="button" aria-haspopup="dialog"');
 }
-
 function refreshDuelPlay563(){
- const control=document.getElementById('duelPlay');
- if(!control)return;
- const guest=duelGuest563();
- control.classList.toggle('joining563',guest);
- control.querySelector('span').textContent=guest?'JOIN 1v1':'1 vs 1';
+ const play=document.getElementById('labPlay'),guest=duelGuest563();
+ if(play){
+   play.classList.toggle('joining',guest);
+   play.textContent=guest?'JOIN DUEL':'PLAY';
+ }
+ const duel=dlg.querySelector('#duelPlay .modeLabel');
+ if(duel)duel.textContent=guest?'JOIN DUEL':'FRIENDLY DUEL';
 }
 try { window.parent.addEventListener('hashchange',refreshDuelPlay563); } catch {}
+function clearDuelInvite(){
+ if(!duelGuest563())return;
+ try {
+   const url=new URL(parent.location.href);
+   url.hash='';
+   parent.history.replaceState(parent.history.state,'',url.href);
+   refreshDuelPlay563();
+ }catch{}
+}
+
+function choosePlayMode(){
+ if(home.hidden||!homeDeckEntries[homeDeckIndex])return;
+ if(duelGuest563())return startHomeDuel563();
+ homeDeckPicker(false);
+ const option=(id,act,art,label)=>button(act,
+   '<span class="modeArt"><img src="./mode-'+art+'-565.webp" alt="" draggable="false"></span>'+
+   '<span class="modeLabel">'+label+'</span>','modePick','id="'+id+'" type="button"');
+ show('playModes','Choose a Mode','<div class="modeGrid">'+
+   option('computerPlay','playComputer','training','VS COMPUTER')+
+   option('duelPlay','duelPlay563','tavern','FRIENDLY DUEL')+
+   '</div>','simpleDialog playModes');
+}
 
 function startHomeDuel563(){
  const deck=homeDeckEntries[homeDeckIndex];
@@ -6285,6 +6308,7 @@ function dropDuel563(){
 }
 function cancelDuel563(reason){
  const wasPlaying=duel563?.started;
+ if(duel563 && !duel563.host && !wasPlaying)clearDuelInvite();
  dropDuel563();
  if(wasPlaying)showHome();else closeModal(false);
  if(reason)duelDialog563('error',reason);
@@ -6323,9 +6347,7 @@ function openDuel563(guest){
 }
 function launchDuel563(d,state){
  d.phase='mulligan';d.started=true;d.slots=null;d.sent=false;
- if(!d.host){
-   try{const u=new URL(parent.location.href);u.hash='';parent.history.replaceState(parent.history.state,'',u.href);refreshDuelPlay563();}catch{}
- }
+ if(!d.host)clearDuelInvite();
  config={f:d.local.f,difficulty:1,opponent:state.sides[1].f};
  buildMode=false;newGame(d.local.cards,state);
 }
@@ -13835,7 +13857,6 @@ function advanceRound(){
 
 function commands(act){
  if(act==='duelCancel563'){cancelDuel563();return;}
- if(act==='duelPlay563'){startHomeDuel563();return;}
  if(act==='deck1')return;
  if(g?.initiativePending&&!stage.hidden)return;
  if(hiddenChoice401&&!['close','back','inspectPrev','inspectNext','showChoice401'].includes(act)&&!/^(deck|bin)[01]$/.test(act))return;
@@ -13848,7 +13869,9 @@ function commands(act){
  case 'installGame':if(screen==='settings')installGame();break;
  case 'settingsRules':rulesFromSettings=true;rules();break;
  case 'playMenu':playMenu();break;
- case 'homePlay387':if(!home.hidden)startHomeDeck();break;
+ case 'homePlay387':choosePlayMode();break;
+ case 'playComputer':if(screen==='playModes')startHomeDeck();break;
+ case 'duelPlay563':if(screen==='playModes')startHomeDuel563();break;
  case 'log':logBook();break;
  case 'closeLog':$('#chronicle').hidden=true;break;
  case 'cancel':cancelSelection();break;
@@ -14367,7 +14390,7 @@ function deckTileInfo399(f,d){
  return {hero,leaderName:C[hero].name,leaderSrc,stats};
 }
 function homeDeckMarkup(){
- return duelPlayMarkup563(button('homePlay387','PLAY','titleButton featured','id="labPlay" type="button"'))+
+ return playHomeButton()+
  '<div class="labDeckDock"><button type="button" class="labDeckSelect homeDeckTile399" id="labSelect" aria-haspopup="true" aria-expanded="false" aria-controls="labPicker"><span class="homeDeckCover399" id="homeDeckCover399"><img class="homeDeckPortrait399" id="labDeckThumb" alt="" draggable="false"></span><span class="homeDeckCopy399"><strong class="labDeckName" id="labDeckName"></strong><span class="homeDeckLeader399" id="homeDeckLeader399"></span><span class="homeDeckStats399" id="homeDeckStats399"></span></span><span class="labDown" aria-hidden="true">‹</span></button><div class="labDeckPicker" id="labPicker" inert aria-hidden="true"><div class="labPickerBody"><ul class="labDeckList" id="labDeckList"></ul></div></div></div>'+
  button('build','DECK BUILDER','titleButton','id="labBuilder" type="button"');
 }
@@ -17869,33 +17892,107 @@ body #modal.inspect::backdrop,body.deckFlowActive #modal.inspect::backdrop{
 }
 </style>
 <style>
-/* Keep the original PLAY button centred over the selected deck. */
-#home .duelActions563 {
-  position:relative;display:grid;grid-area:1/1;justify-self:center;
-  width:min(100%,calc(var(--fiabam-control-h437)*2.45));
+/* Invites go directly to the guest lobby. */
+#home #homeChoices #labPlay.joining{
+ font-size:clamp(12px,calc(.30 * var(--fiabam-control-h437)),22px);
+ letter-spacing:0;padding:0;
 }
-#home #duelPlay {
-  position:absolute;right:calc(100% + clamp(6px,1vw,15px));top:0;width:100%;height:100%;
-  gap:.28em;color:#ffedc3;white-space:nowrap;
-  font:700 clamp(13px,calc(.4 * var(--fiabam-control-h437)),27px)/1 var(--show);
-  background:var(--fiabam-builder437) center/100% 100% no-repeat;
-  filter:drop-shadow(0 2px 2px #190e0ba0);
-  transition:filter .15s,transform .15s;
+#modal.playModes{
+ --unit:min(var(--app-h,1vh),1.04vw);
+ --trim:max(1px,calc(.26 * var(--unit)));
+ width:calc(86 * var(--unit));max-width:94vw;max-height:95vh;
+ padding:calc(3.75 * var(--unit)) calc(5.65 * var(--unit)) calc(4.65 * var(--unit));
+ overflow:visible;
+ background:radial-gradient(ellipse at 50% 25%,#153345,#0a2332 60%,#061a28);
+ border:var(--trim) solid #f4c578;
+ border-radius:calc(3 * var(--unit));
+ box-shadow:0 0 0 calc(.48 * var(--unit)) #27150e,inset 0 0 0 var(--trim) #8b4617,inset 0 0 0 calc(1.6 * var(--trim)) #f0ad50,0 calc(1.5 * var(--unit)) calc(4 * var(--unit)) #10070beb;
 }
-#home #duelPlay .ico {font-size:1.26em;filter:drop-shadow(0 1px 1px #230d09a0)}
-#home #duelPlay.joining563 {
-  font-size:clamp(12px,calc(.33 * var(--fiabam-control-h437)),23px);
-  color:#43240f;background-image:var(--fiabam-play437);
-  filter:brightness(1.13) drop-shadow(0 0 5px #ffe599) drop-shadow(0 2px 2px #190e0ba0);
+@media(max-height:650px){
+ #modal.playModes{--unit:min(1.06vw,calc(var(--app-h,1vh) * 1.28))}
 }
-#home #duelPlay:hover {filter:brightness(1.17) drop-shadow(0 2px 3px #190e0bc0);transform:translateY(-1px)}
-#home #duelPlay:active {transform:translateY(2px)}
-@media(max-height:360px) {
-  #home #duelPlay {font-size:15px}
-  #home #duelPlay.joining563 {font-size:12px}
+#modal.playModes::backdrop{
+ background:#100911a8;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);
 }
-@media(max-height:340px),(max-width:640px) {
-  #home #duelPlay.joining563 .ico {display:none}
+#modal.playModes h1{
+ display:flex;align-items:center;justify-content:center;gap:calc(2.2 * var(--unit));
+ margin:0 6% calc(3.5 * var(--unit));line-height:1.12;letter-spacing:0;
+ font-size:calc(4.9 * var(--unit));white-space:nowrap;
+ text-shadow:0 .06em .02em #281206,0 .09em .2em #030a17;
+}
+#modal.playModes h1::before,#modal.playModes h1::after{
+ content:"";flex:1;height:max(1px,calc(.19 * var(--unit)));
+ background:linear-gradient(to right,#c38c3900,#d6a957 90%,#ffda82);
+}
+#modal.playModes h1::after{transform:scaleX(-1)}
+#modal.playModes>.exit{
+ --circle:clamp(23px,calc(4 * var(--unit)),52px);
+ position:absolute;display:grid;place-items:center;z-index:2;
+ top:calc(4.55 * var(--unit));right:calc(4.55 * var(--unit));
+ transform:translate(50%,-50%);padding:0;margin:0;
+ width:max(42px,calc(var(--circle) + 10px));height:max(42px,calc(var(--circle) + 10px));
+ background:transparent;border:0;box-shadow:none;
+}
+#modal.playModes>.exit .ico{display:none}
+#modal.playModes>.exit:focus-visible{outline:none}
+#modal.playModes>.exit:focus-visible::before{border-color:#ffeb98;box-shadow:0 0 0 1px #ffcf65}
+#modal.playModes>.exit::before{
+ content:"×";box-sizing:border-box;display:grid;place-content:center;
+ width:var(--circle);height:var(--circle);border:1px solid #d5ab62;border-radius:50%;
+ background:#081520;color:#ffedc5;font:400 calc(.84 * var(--circle))/1 Arial,sans-serif;
+}
+#modal.playModes .modeGrid{
+ display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:calc(4.35 * var(--unit));
+}
+#modal.playModes .modePick{
+ display:grid;grid-template-columns:100%;border-radius:calc(1.3 * var(--unit));min-width:0;
+ transition:transform .14s ease,filter .14s ease;
+ 
+}
+#modal.playModes .modeArt{
+ display:block;width:94.5%;justify-self:center;aspect-ratio:.897;
+ border-radius:calc(1.2 * var(--unit));padding:calc(.54 * var(--unit));
+ box-shadow:0 0 0 var(--trim) #1d100d,inset 0 0 0 1px #ffda87,0 0 calc(1.2 * var(--unit)) #010913ba;
+ background:linear-gradient(130deg,#98662c,#ffeda6 12%,#fad471 27%,#a46521 45%,#da9a40 47%,#ffe39d 61%,#99561b 85%,#d69745);
+ position:relative;overflow:hidden;
+}
+#modal.playModes .modeArt img{
+ display:block;position:absolute;inset:calc(.54 * var(--unit));
+ width:calc(100% - 1.08 * var(--unit));height:calc(100% - 1.08 * var(--unit));
+ object-fit:cover;object-position:center top;
+ border:max(1px,calc(.18 * var(--unit))) solid #24131a;
+ border-radius:calc(.69 * var(--unit));pointer-events:none;
+}
+#modal.playModes .modeLabel{
+ position:relative;display:grid;place-items:center;margin-top:calc(-1 * var(--unit));
+ height:calc(7.15 * var(--unit));width:100%;white-space:nowrap;
+ font:700 calc(2.82 * var(--unit))/1 var(--show);color:#311704;
+ border-radius:calc(1.1 * var(--unit));
+ background:linear-gradient(138deg,#fff1bc,#ffd353 18%,#9f4f12 43%,#ffe99a 65%,#ffb129 90%,#ffe6a1);
+ box-shadow:0 0 0 var(--trim) #23100b,0 calc(.45 * var(--unit)) calc(.7 * var(--unit)) #020710cc;
+ isolation:isolate;
+}
+#modal.playModes .modeLabel::before{
+ content:'';position:absolute;inset:var(--trim);z-index:-1;
+ border:max(1px,calc(.17 * var(--unit))) solid #713106;border-radius:calc(.86 * var(--unit));
+ box-shadow:inset 0 .11em .13em #ffea895e,inset 0 -.16em .18em #84360855;
+ background:linear-gradient(135deg,#fff0 14%,#fff5b92b 14%,#fff8cb29 20%,transparent 20%,transparent 80%,#a6460829 80%,#a647081c 89%,transparent 89%),radial-gradient(ellipse at 45% 28%,#ffde6e,#ffb524 64%,#df760c);
+}
+#modal.playModes #duelPlay .modeLabel{
+ color:#ffebb1;text-shadow:0 .06em .08em #301009;
+}
+#modal.playModes #duelPlay .modeLabel::before{
+ border-color:#4b1307;
+ background:linear-gradient(135deg,transparent 11%,#f4772524 11%,#f38e1821 19%,transparent 19%,transparent 79%,#f2681a21 79%,#f3791821 87%,transparent 87%),radial-gradient(ellipse at 45% 28%,#a93914,#7c200d 65%,#501004);
+ box-shadow:inset 0 .11em .14em #ffb34e42,inset 0 -.13em .14em #53100099;
+}
+@media(hover:hover){
+ #modal.playModes .modePick:hover{transform:translateY(calc(-.45 * var(--unit)));filter:brightness(1.12) drop-shadow(0 .5em .5em #000a)}
+}
+#modal.playModes .modePick:active{transform:scale(.982);filter:brightness(1.06)}
+@media(prefers-reduced-motion:reduce){#modal.playModes .modePick{transition:none}}
+@media(max-height:500px){
+ #modal.playModes .modeLabel{font-size:calc(3.12 * var(--unit));height:calc(7.85 * var(--unit))}
 }
 
 #modal.duelDialog563 {
