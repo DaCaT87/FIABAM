@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#061722">
-<title>Fiabam · v566</title>
+<title>Fiabam · v567</title>
 <script>
 // The game frame is the viewport. Ignore transient empty sizes during startup.
 (function () {
@@ -2225,6 +2225,7 @@ dialog.seaDeckChoice .choiceSummary strong{color:#ffe0a2}
 #stage .card:is(.charging,.lanternSource,.pendingDeploy,.activeSource),#stage .card.unit:is(.charging,.lanternSource,.pendingDeploy,.activeSource){box-shadow:var(--ui-source-ring)!important;outline:none!important;filter:none!important}
 #stage .card.unit:is(.target,.enemyAim,.markedTarget),#stage .card.unit:is(.target,.enemyAim,.markedTarget):is(:hover,.aimFocus){box-shadow:var(--ui-target-ring)!important;outline:none!important;filter:none!important;translate:none}
 #stage .card.pendingDeploy.target{box-shadow:var(--ui-target-ring)!important}
+#stage #rows .card.unit.activeSource{box-shadow:var(--ui-source-ring)!important}
 #stage .lane:is(.enabled,.hot)::after,#stage .lane.enabled:is(:hover,:focus-visible)::after{background:linear-gradient(90deg,transparent,#edc46f19,transparent);box-shadow:inset 0 0 0 2px var(--ui-gold),inset 0 0 9px var(--ui-gold-glow)}
 #stage #rows.recruitPlacement .lane.enabled::after{
  background:transparent;box-shadow:inset 0 0 0 2px #e3b45d85;
@@ -6334,8 +6335,16 @@ function openDuel563(guest){
    },
    onData:msg=>{
      if(duel563!==d)return;
-     try{checkDuelPacket563(msg);receiveDuel563(d,msg);}
-     catch(error){console.warn('Invalid duel message',error);cancelDuel563('Both players should reopen the game and use a new invite.');}
+     // A move may arrive while the previous attack is still on screen.
+     // Serialize follow-up packets, including round transitions and choices.
+     d.inbox=(d.inbox||Promise.resolve()).then(()=>{
+       if(duel563!==d)return;
+       checkDuelPacket563(msg);return receiveDuel563(d,msg);
+     }).catch(error=>{
+       if(duel563!==d)return;
+       console.warn('Invalid duel message',error);
+       cancelDuel563('Both players should reopen the game and use a new invite.');
+     });
    },
    onClose:why=>{
      if(duel563!==d||d.started&&g?.status==='end')return;
@@ -6375,7 +6384,8 @@ function receiveDuel563(d,m){
    checkDuel563(d.phase==='play'&&!d.mine&&m.rev===d.rev+1);
    checkDuelGame563(m.state);
    checkDuel563(m.state.round===g.round&&m.state.turnSerial>=g.turnSerial);
-   d.rev=m.rev;receiveMove563(d,m);break;
+   checkDuel563(m.effects==null||Array.isArray(m.effects)&&m.effects.length<=64);
+   d.rev=m.rev;return receiveMove563(d,m);
  case 'next':
    checkDuel563(d.host&&d.phase==='between'&&m.round===g.round);
    d.remoteNext=true;dealNext563(d);break;
@@ -6403,35 +6413,189 @@ function beginDuelTurn563(d,state){
  g=state;d.phase='play';d.mine=g.turn===0;d.changed=false;d.localNext=d.remoteNext=false;
  closeModal(false);sel=null;render();chime('swap');schedule();
 }
+// The acting peer alone resolves rules, targets and random effects. Attach the
+// presentation to its numbered move. Keep intermediate boards only for chained
+// actions (e.g. Leandro -> play, or Mercenary Lord -> spawn).
+function duelBoard(){
+ return {
+   seq:g.seq,visualDamage:g.visualDamage||[],cannonShots:g.cannonShots||[],
+   sides:g.sides.map(({rows,hp,used,leaderCharges})=>({rows,hp,used,leaderCharges}))
+ };
+}
+function recordDuelEffect(m,p,sequence,extra={}){
+ const d=duel563;
+ if(!d?.mine||d.phase!=='play')return;
+ d.changed=true;
+ const {mode,id,src,t,t2,t3,r,i,side,aim,recruitId,targetRow,targetSide,playedHandPower,leapRose555}=m;
+ const move={mode,id,src,t,t2,t3,r,i,side,aim,recruitId,targetRow,targetSide,playedHandPower,leapRose555};
+ // Use geometry from the receiver's own board. No DOM nodes, hand contents,
+ // unrevealed choices or pixel positions belong in the presentation.
+ // Keep event identities across JSON so a spawn after a volley happens at
+ // the correct hit. The receiver reconstructs groups from the event indices.
+ if(sequence?.groups?.length){
+   sequence={...sequence,groups:sequence.groups.map(group=>({
+     ...group,events:group.events.map(e=>sequence.events.indexOf(e))
+   }))};
+ }
+ const frame=flipDuelState({move,p,sequence,board:duelBoard(),merc:g.mercFX495,...extra});
+ (d.effects??=[]).push(frame);
+ return frame;
+}
 function sendMove563(force=false){
  const d=duel563;
- if(!d?.mine||d.phase!=='play'||(!d.changed&&!force))return;
+ if(!d?.mine||d.phase!=='play'||(!d.changed&&!force)||d.viewing)return;
  d.changed=false;d.phase=g.status;d.mine=g.status==='play'&&(g.choice?g.choice.p:g.turn)===0;
  const remaining=turnClock.match===g&&turnClock.serial===g.turnSerial?turnClock.remaining:TURN_LIMIT_MS;
- sendDuel563('move',{rev:++d.rev,state:flipDuelState(g),remaining});
+ const effects=d.effects?.splice(0)||[],last=effects.at(-1);
+ // The authoritative state already carries the final board.
+ if(last&&!last.wave)delete last.board;
+ sendDuel563('move',{rev:++d.rev,state:flipDuelState(g),remaining,effects});
 }
-function receiveMove563(d,m){
- const previous=g,wasTurn=g.turnSerial,units=new Map([0,1].flatMap(p=>all(g,p).map(u=>[u.uid,u.power])));
+
+function checkDuelEffect(f){
+ const m=f?.move;
+ checkDuel563(m&&[0,1].includes(f.p)&&['attack','play','order','leader','choice','cannon','endTurn','discard'].includes(m.mode));
+ checkDuel563(m.mode==='endTurn'||knownCard563(m.id));
+ for(const key of ['src','t','t2','t3','i','r','side','targetRow','targetSide'])checkDuel563(m[key]==null||Number.isInteger(m[key]));
+ checkDuel563(!m.recruitId||knownCard563(m.recruitId));
+ if(f.sequence){
+   const q=f.sequence;
+   checkDuel563(Array.isArray(q.events)&&Array.isArray(q.groups)&&q.events.length<=512&&q.groups.length<=128);
+   for(const e of q.events)checkDuel563([0,1].includes(e.hero)||Number.isInteger(e.uid)&&knownCard563(e.id));
+   for(const group of q.groups){
+     checkDuel563(Array.isArray(group.events)&&group.events.every(i=>Number.isInteger(i)&&i>=0&&i<q.events.length));
+     group.events=group.events.map(i=>q.events[i]);
+   }
+   for(const a of q.arrivals||[])checkDuel563(knownCard563(a.id)&&Number.isInteger(a.uid)&&[0,1].includes(a.p)&&[0,1].includes(a.r));
+ }
+ if(f.wave)checkDuel563(Number.isInteger(f.wave.uid)&&Array.isArray(f.wave.steps)&&f.wave.steps.length===3);
+ for(const b of [f.board,...(f.wave?.steps||[])].filter(Boolean)){
+   checkDuel563(Number.isInteger(b.seq)&&Array.isArray(b.sides)&&b.sides.length===2);
+   for(const [p,s] of b.sides.entries())checkDuel563(Number.isFinite(s.hp)&&Array.isArray(s.rows)&&s.rows.length===2&&s.rows.every((row,r)=>Array.isArray(row)&&row.length<=12&&row.every(u=>u.p===p&&u.r===r&&knownCard563(u.id)&&Number.isInteger(u.uid))));
+ }
+}
+function setDuelBoard(frame){
+ for(const p of [0,1]){
+   const {rows,hp,used,leaderCharges}=frame.sides[p];
+   Object.assign(g.sides[p],{rows,hp,used,leaderCharges});
+ }
+ g.seq=frame.seq;g.visualDamage=frame.visualDamage||[];g.cannonShots=frame.cannonShots||[];
+}
+async function replayDuelEffect(d,f,final){
+ const match=g,valid=()=>duel563===d&&g===match&&!stage.hidden;
+ const {move:m,p,sequence:q}=f;
+ const prior=match.sides.flatMap((s,who)=>all(match,who).map(u=>({...u,b:unitRect(u.uid),el:$('[data-u="'+u.uid+'"]')})));
+ prior.arrivalSeq=match.seq;
+ const prev=[total(match,0),total(match,1)],hp=match.sides.map(s=>s.hp);
+ const fromHand=heldNodes(p)[m.i]?.getBoundingClientRect();
+ let start=m.src?unitRect(m.src):m.mode==='leader'?rect('[data-lead="'+p+'"]'):fromHand||rect(p?'#foehand':'#hand');
+ if(m.mode==='play'&&C[m.id].spell){
+   const special=confirmedSpecial={match,serial:match.turnSerial,p,i:m.i,id:m.id};
+   fan();syncSpecialCard();
+   await new Promise(done=>{
+     special.release=done;
+     holdOpponentSpecial(special,SPECIAL_HOLD_MS,done).catch(done);
+   });
+   if(!valid()||confirmedSpecial!==special)return;
+   start=rect('#pendingSpecial .card')||start;
+   clearSpecial();stage.inert=true;
+ }
+ beginHandFX();
+ if(f.board)setDuelBoard(f.board);
+ else {
+   // Use a presentation copy. Final state (including RNG and turn) is applied
+   // just once after all its effects, even if a visual is interrupted.
+   match.sides=snapshotGame560(final.sides);
+   match.seq=final.seq;match.visualDamage=final.visualDamage||[];match.cannonShots=final.cannonShots||[];
+ }
+ match.choice=final.choice?.kind==='bc:redirect'?final.choice:null;
+ if(reduced.matches){
+   await stillAction(m,p);
+   if(valid())render();
+   return;
+ }
+ if(f.hourglass?.length){
+   await presentTimedHourglass535(match,f.hourglass,prior,()=>{},q?.arrivals||[]);
+   if(!valid())return;
+   stage.inert=true;
+ }
+ if(f.wish){
+   const source=prior.find(a=>a.uid===m.src),victim=prior.find(a=>a.uid===m.t);
+   if(source?.b&&f.wish==='draw'){
+     const key=handEntries(p).at(-1)?.key;
+     handFXState.lampDraw={p,key,sourceUid:m.src,sourceRect:source.b};
+   }else if(source?.b&&['heal','destroy'].includes(f.wish)){
+     const target=f.wish==='heal'?$('[data-lead="'+p+'"] .figure'):victim?.el;
+     if(target){
+       const played=await playLampWish493(match,f.wish,source.b,target.getBoundingClientRect(),{
+         p,sourceEl:source.el,targetEl:target,uid:victim?.uid,hpBefore:hp[p],hpAfter:match.sides[p].hp,valid
+       });
+       if(!valid())return;
+       if(played&&f.wish==='destroy'){victim.lampGone493=true;target.style.visibility='hidden';}
+       if(played&&f.wish==='heal'){source.lampPresented493=true;hp[p]=match.sides[p].hp;}
+     }
+   }
+ }
+ if(m.mode==='endTurn'){
+   await presentTurnBoard535(prior,p,f.hourglass?.length?null:q,()=>{});
+ }else if(m.mode==='discard'){
+   render();
+   if(fromHand)await moveCard({id:m.id,p,from:cardPose(fromHand),to:pilePose(p,true),kind:'discard',hidden:true,duration:600}).done;
+ }else if(shouldOrder(q)||q?.events?.length&&(m.mode==='cannon'||m.mode==='choice'||monsterDevourKind(m,m.t))){
+   await runOrderedImpacts(match,m,p,prior,start,q,()=>{});
+ }else{
+   const rowTx=renderHeldRows(prior);
+   await finishHeldRows(rowTx,showResolution(m,p,prior,start,prev,hp));
+ }
+ if(!valid())return;
+ stage.inert=true;
+ await waitForPlayEffects(true);
+ if(!valid())return;
+ await flushHandFX();
+ if(!valid())return;
+ if(m.leapRose555)await presentLeapRose555(match,p);
+ if(f.merc?.length&&valid()){
+   match.mercFX495=f.merc;
+   await presentMerc495(match);
+ }
+ if(f.wave?.steps?.length===3&&valid())await runKrakenSequence(match,f.wave);
+ if(valid())await waitForPlayEffects(true);
+}
+async function receiveMove563(d,m){
+ const match=g,wasTurn=g.turnSerial;
  clearTimeout(actionTimer);clearAim();hideTip();lastMove=null;sel=null;
- if(bannerGate401?.match===previous){bannerGate401=null;stage.inert=false;}
- // Preserve the match identity for clock and announcement keys.
+ if(bannerGate401?.match===match){bannerGate401=null;stage.inert=false;}
+ if(dlg.open&&(m.state.status!=='play'||m.state.choice))closeModal(false);
+ const frames=m.effects||[];
+ if(frames.length){
+   d.viewing=true;stage.inert=true;syncTurnClock();hideTurnBanner();
+   try{
+     for(const frame of frames){
+       if(duel563!==d||g!==match||stage.hidden)return;
+       checkDuelEffect(frame);
+       await replayDuelEffect(d,frame,m.state);
+     }
+   }catch(error){console.warn('Duel playback',error);}
+   finally{
+     d.viewing=false;
+     if(duel563===d&&g===match){
+       clearSpecial();handFXState=null;rowVisualHold=null;
+       cleanupArrivalHolds535(match);stage.inert=false;
+     }
+   }
+ }
+ if(duel563!==d||g!==match||stage.hidden)return;
+ // Preserve match identity for clock and announcement keys.
  for(const key of Object.keys(g))if(!Object.prototype.hasOwnProperty.call(m.state,key))delete g[key];
  Object.assign(g,m.state);
  d.phase=g.status;d.mine=g.status==='play'&&(g.choice?g.choice.p:g.turn)===0;d.changed=false;
- if(dlg.open&&(g.status!=='play'||g.choice))closeModal(false);
  if(wasTurn===g.turnSerial&&Number.isFinite(m.remaining)&&!d.mine)
    turnClock={match:g,serial:g.turnSerial,remaining:Math.min(TURN_LIMIT_MS,Math.max(0,m.remaining)),last:performance.now()};
  render();
- if(!reduced.matches){
-   for(const u of [...all(g,0),...all(g,1)]){
-     const node=$('[data-u="'+u.uid+'"]');if(!node)continue;
-     if(!units.has(u.uid))node.animate([{opacity:0,translate:'0 -12px'},{opacity:1,translate:'0 0'}],240);
-     else if(units.get(u.uid)!==u.power)node.animate([{filter:'brightness(1.7)'},{filter:'brightness(1)'}],290);
-   }
- }
  if(g.choice){seaPrompt();return;}
  schedule();
 }
+
 function nextDuelRound563(d){
  if(d.localNext||d.phase!=='between')return;
  d.localNext=true;
@@ -6686,7 +6850,7 @@ function card(id,cl='',attrs='',u=null,shownPower,shownBase){
  ${cl.includes('scentActive')?'<span class="scentGlow" aria-hidden="true"></span>':''}<span class="pic">${face(id,u)}</span><span class="cardFrame" aria-hidden="true"></span>${c.leader?'':`<span class="power ${typeIcon?'typeIcon':''} ${val>basePower?'boost':val<basePower?'hurt':''} ${val>=10?'large':''}"><span class="powerValue">${typeIcon==='wand'?`<img class="typeArt" src="${approvedWandArt}" alt="Special">`:typeIcon==='cup'?`<img class="typeArt" src="${typeIconArt.cup}" alt="Artifact">`:val}</span></span>`}
  ${u?.barrier?'<span class="wardAura" aria-hidden="true">'+wardVeil()+'</span>':''}${armorBadge(armor)}${u?`${sleepMark}<span class="badges">${badges}</span>`:`<span class="caption ${c.name.length>15?'long':c.name.length>10?'midlen':''}">${c.name}</span>`}${rapidMark}</button>`;
 }
-function human(){return !hiddenChoice401&&!confirmedSpecial&&!g?.choice&&!g?.resolvingExcalibur&&!stage.hidden&&g?.status==='play'&&!g.initiativePending&&!g.redrawing&&g.turn===0&&!g.sides[0].passed}
+function human(){return !duel563?.viewing&&!hiddenChoice401&&!confirmedSpecial&&!g?.choice&&!g?.resolvingExcalibur&&!stage.hidden&&g?.status==='play'&&!g.initiativePending&&!g.redrawing&&g.turn===0&&!g.sides[0].passed}
 function drawTools(){
  $('#tools').innerHTML=tool('menu','menu','Menu');
 }
@@ -7173,7 +7337,7 @@ function syncSpecialCard(){
 function clearSpecial(){
  if(firingSpecial){firingSpecial=null;stage.inert=false;}
  if(!confirmedSpecial)return;
- cancelAnimationFrame(confirmedSpecial.frame);
+ cancelAnimationFrame(confirmedSpecial.frame);confirmedSpecial.release?.();
  confirmedSpecial=null;
  stage.inert=false;
  syncSpecialCard();
@@ -7205,6 +7369,10 @@ function cancelSelection(released=null,fromDrag=null,timedOut=false){
  pendingPlay=null;sel=null;
  if(dlg.open&&(screen==='seaChoice'||screen==='recruit'||screen==='monsterPick'&&wasMonsterPick))closeModal(false);
  if(state?.rollback){
+   if(duel563?.effects){
+     duel563.effects.length=state.effectCount||0;
+     duel563.changed=duel563.effects.length>0;
+   }
    // Escape restores the entire provisional play, including cards, HP, deck and log.
    for(const k of Object.keys(g))if(!(k in state.rollback))delete g[k];
    Object.assign(g,state.rollback);
@@ -7384,6 +7552,7 @@ function fireCannon(state,uid){
  if(!ok){handFXState=null;nextCannon(state);return;}
  if(g.log[0]){g.log[0].cardId='p4';g.log[0].targetId=uid?prior.find(x=>x.uid===uid)?.id:leader(g,1-p);}
  const shot={mode:'cannon',id:'p4',src:source,t:uid,aim:uid?'unit':'hero'};
+ recordDuelEffect(shot,p,seq);
  runOrderedImpacts(g,shot,p,prior,unitRect(source),seq,()=>nextCannon(state));
 }
 
@@ -8461,7 +8630,6 @@ function completeSeaChoice(index,target){
  const prior=all(g,0).concat(all(g,1)).map(x=>({...x,b:unitRect(x.uid),el:$('[data-u="'+x.uid+'"]')}));prior.arrivalSeq=g.seq;
  const prev=[total(g,0),total(g,1)],prevHP=g.sides.map(s=>s.hp),start=unitRect(job.kind==='bc:redirect'?job.attacker:job.uid)||((job.kind?.startsWith('bc:')&&job.p===0)?rect('#pendingSpecial:not([hidden]) .card'):null);g.visualDamage=[];
  beginHandFX();if(job.kind?.startsWith('bc:'))g.visualSequence={kind:'general',events:[],groups:[],batch:0};if(!Fable.resolveChoice(g,index,target)){handFXState=null;g.visualSequence=null;return false;}
- if(duel563)duel563.changed=true;
  const seq=g.visualSequence;g.visualSequence=null;
  if(dlg.open)closeModal(false);
  if(bcUI434?.job===job)bcUI434=null;sel=null;
@@ -8549,12 +8717,14 @@ function completeSeaChoice(index,target){
  function showChoice459(){
  const redirected=job.kind==='bc:redirect',visualP=redirected?1-job.p:job.p,attacker=redirected?prior.find(u=>u.uid===job.attacker):null;
  const choiceMove=attacker?{mode:'attack',id:attacker.id,src:attacker.uid,t:job.options[index]?.uid||0,aim:'unit'}:{mode:'choice',id:job.id,src:job.uid,t:target||job.options[index]?.uid||job.options[index]?.move?.t||0,targetRow:job.options[index]?.move?.targetRow};
+ const wish=job.id!=='bc27'?null:job.kind==='bc:wishdraw'?'draw':job.kind==='bc:destroy'?'destroy':job.options[index]?.wish==='heal'?'heal':null;
+ if(!wishBefore||wish)recordDuelEffect(choiceMove,visualP,seq,wish?{wish}:{});
  if(job.kind?.startsWith('bc:')&&seq?.events?.length)return runOrderedImpacts(g,choiceMove,visualP,prior,start,seq,finishAction);
  const rowTx=renderHeldRows(prior);
  // Keep the pre-draw count until the summon actually leaves the pile.
  if(job.kind==='bc:trap'&&!reduced.matches&&newArrivals(prior).some(u=>u.arrivalFX.kind==='summon'))pileValue(job.p,g.sides[job.p].deck.length+1);
  const arrivals=showResolution(choiceMove,visualP,prior,start,prev,prevHP);
- afterArrivals(finishHeldRows(rowTx,arrivals),finishAction);return true;
+ afterArrivals(finishHeldRows(rowTx,arrivals)||waitForPlayEffects(true),finishAction);return true;
  }
 }
 function openRecruit(list){
@@ -10003,8 +10173,32 @@ function playFromHand(m,automatic,start,prepared){
  });
 }
 
-function action(m,automatic=false,visualStart=null,prepared=null){
+// Give the source and victims a readable static indication in reduced motion.
+async function stillAction(move,p){
+ if(!move||!(move.mode==='attack'||move.mode==='order'||move.mode==='leader'||move.mode==='play'&&C[move.id]?.spell))return;
+ const nodes=[];
+ for(const node of $$('#stage .enemyAim,#stage .target,#stage .heroTarget'))node.classList.remove('enemyAim','target','heroTarget');
+ const mark=(node,name)=>{if(node){node.classList.add(name);nodes.push([node,name]);}};
+ const hero=seat=>$('[data-lead="'+seat+'"]');
+ const unit=uid=>$('[data-u="'+uid+'"]');
+ mark(move.mode==='leader'?hero(p):move.src?unit(move.src):p===0?heldNodes(p)[move.i]:null,'activeSource');
+ if(move.aim==='hero')mark(hero(move.side??1-p),'markedTarget');
+ else for(const uid of [move.t,move.t2,move.t3].filter(Boolean))mark(unit(uid),'markedTarget');
+ if(move.targetRow!=null)mark($('[data-lane="'+(move.targetSide??1-p)+move.targetRow+'"]'),'markedTarget');
+ try{await new Promise(resolve=>setTimeout(resolve,move.mode==='attack'?740:600));}
+ finally{for(const [node,name] of nodes)node.classList.remove(name);}
+}
+
+function action(m,automatic=false,visualStart=null,prepared=null,indicated=false){
  if(confirmedSpecial||pendingPlay||g.resolvingExcalibur||g.status!=='play'||g.initiativePending||g.redrawing)return;
+ if(!indicated&&reduced.matches&&m&&(['order','leader','attack'].includes(m.mode)||m.mode==='play'&&C[m.id]?.spell&&g.turn===0)){
+   const match=g,serial=g.turnSerial;
+   stage.inert=true;syncTurnClock();
+   return stillAction(m,g.turn).then(()=>{
+     if(g!==match||stage.hidden||match.turnSerial!==serial)return;
+     stage.inert=false;return action(m,automatic,visualStart,prepared,true);
+   });
+ }
  const foolGenerated=m?.mode==='play'&&g.followup?.job.source==='fool';
  if(foolGenerated&&!visualStart)visualStart=rect('[data-lead="'+g.turn+'"] .heroPower');
  if(m?.mode==='play'&&g.followup?.job.source==='merc'){
@@ -10572,7 +10766,7 @@ function resolveAction(m,automatic,visualStart,prepared){
  const targetBefore=m?.t?find(g,m.t):null;
  const targetId=targetBefore?.trapFaceDown&&targetBefore.p===1?null:targetBefore?.id??(m?.aim==='hero'?leader(g,m.side??1-p):null),oldLog=g.log[0];
  const queue=m?.mode==='play'&&!C[m.id].spell&&!g.koPending?Fable.adjacentCannons(g,p,m.id,m.r,m.position):[];
- const chain=queue.length?{match:g,serial:g.turnSerial,owner:p,id:m.id,returnIndex:m.i,queue,
+ const chain=queue.length?{match:g,serial:g.turnSerial,owner:p,id:m.id,returnIndex:m.i,queue,effectCount:duel563?.effects?.length||0,
    rollback:p?null:snapshotGame560(g),previousMove:lastMove,placedUid:g.seq+1,deployed:true}:null;
  if(chain)m={...m,deferCannons:true};
  sel=null;monsterPickState=null;lastMove=m;g.visualDamage=[];
@@ -10581,7 +10775,6 @@ function resolveAction(m,automatic,visualStart,prepared){
  g.visualSequence=!m||kind==='scatter'||m?.mode==='attack'||m?.mode==='play'||m?.mode==='order'||m?.mode==='leader'&&m.id==='m0'?{kind,events:[],groups:[],batch:0}:null;
  if(m){g.deferExcalibur=true;const ok=prepared?(delete g.followup,Object.assign(g,prepared),true):Fable.apply(g,m);g.deferExcalibur=false;if(!ok){handFXState=null;firingSpecial=null;g.visualSequence=null;render();schedule();return}chime(m.mode==='discard'?'swap':m.mode==='attack'?'foe':m.mode==='play'?p?'foe':'play':'order')}
  else {Fable.pass(g,automatic);chime('pass')}
- if(duel563)duel563.changed=true;
  if(firstLeap555&&g.sides[p].foolOffers?.length===3)m={...m,leapRose555:true};
  holdCooldown(m);
  if(m?.mode==='play'&&m.id==='bc18'&&m.t&&!find(g,m.t)){
@@ -10597,6 +10790,7 @@ function resolveAction(m,automatic,visualStart,prepared){
  if(g.pendingExcalibur?.length||g.pendingKraken)g.resolvingExcalibur=true;
  const seq=g.visualSequence;g.visualSequence=null;
  const hourglass471=takeHourglass471(g);
+ recordDuelEffect(m||{mode:'endTurn'},p,seq,hourglass471.length?{hourglass:hourglass471}:{});
  if(hourglass471.length){
    if(firingSpecial?.match===g)firingSpecial=null;
    return presentTimedHourglass535(g,hourglass471,prior,()=>presentTurnBoard535(prior,p,null));
@@ -10612,7 +10806,8 @@ function resolveAction(m,automatic,visualStart,prepared){
  const rowTx=renderHeldRows(prior,m?.alreadyLanded?{id:m.recruitId||m.id,p,b:start}:null);
  if(m){
    if(m.mode==='discard'){return finishHeldRows(rowTx,baseDiscard(m,p,discardFrom,previousDiscardCount,movingHand));}
-   const jobs=finishHeldRows(rowTx,showResolution(m,p,prior,start,prev,prevHP));
+   // Hits with no row changes or summons still have finite visual effects.
+   const jobs=finishHeldRows(rowTx,showResolution(m,p,prior,start,prev,prevHP))||waitForPlayEffects(true);
    if(baba){
      return afterArrivals(jobs,()=>playBabaDiscard(baba,p,previousDiscardCount,finishAction));
    }
@@ -10641,9 +10836,10 @@ async function beginEvolutionStage(m,automatic,visualStart,interactive){
  g.deferExcalibur=true;
  beginHandFX();const ok=Fable.apply(g,{...m,deferEvolution:true});
  g.deferExcalibur=false;g.visualSequence=null;
- if(!ok||!g.evolutionPending){stage.inert=false;render();if(ok){finishAction();}else{handFXState=null;schedule();}return;}
+ if(!ok||!g.evolutionPending){stage.inert=false;render();if(ok){recordDuelEffect(m,p,null);finishAction();}else{handFXState=null;schedule();}return;}
  const uid=g.evolutionPending.uid,u=find(g,uid);
- const state=pendingPlay={match,serial:g.turnSerial,owner:p,id:u.id,i:-1,placedUid:uid,deployed:true,spell:true,inHand:true,landing:true,evolution:true,rollback,previousMove,initialMoves,list:[]};
+ const evolutionEntry=duel563?flipDuelState({move:{mode:'play',id:m.id,i:m.i},p,board:duelBoard()}):null;
+ const state=pendingPlay={match,evolutionEntry,serial:g.turnSerial,owner:p,id:u.id,i:-1,placedUid:uid,deployed:true,spell:true,inHand:true,landing:true,evolution:true,rollback,previousMove,initialMoves,list:[]};
  lastMove=m;chime(p?'foe':'play');const rowTx=renderHeldRows(prior);
  
  try{
@@ -10684,6 +10880,8 @@ async function finishEvolutionStage(state,m){
  pendingPlay=null;
  if(!ok){handFXState=null;stage.inert=false;render();schedule();return;}
  const visual=move||{mode:'play',id:state.id,r:0,src:state.placedUid,t:0,alreadyLanded:true};
+ if(state.evolutionEntry&&duel563)(duel563.effects??=[]).push(state.evolutionEntry);
+ recordDuelEffect({...visual,mode:'choice',src:state.placedUid},p,seq);
  if(baba)baba.drawn=Math.max(0,g.sides[p].hand.length-priorCount+1);
  const finish=()=>{stage.inert=false;finishAction();};
  if(shouldOrder(seq)||monsterDevourKind(visual,visual.t)&&seq?.events.length){
@@ -11549,8 +11747,18 @@ async function runOrderedImpacts(match,m,p,prior,start,seq,continuation=null){
  }
 }
 
-async function runKrakenSequence(match){
- beginHandFX();const uid=match.pendingKraken;delete match.pendingKraken;
+async function runKrakenSequence(match,replay=null){
+ beginHandFX();const uid=replay?.uid??match.pendingKraken;delete match.pendingKraken;
+ const waveFrame=!replay&&duel563?.effects?.at(-1);
+ if(waveFrame)waveFrame.wave={uid,steps:[]};
+ const phase=n=>{
+   if(replay)setDuelBoard(replay.steps[n]);
+   else{
+     Fable.krakenPhase(match,uid,n);
+     if(waveFrame)waveFrame.wave.steps.push(flipDuelState(duelBoard()));
+   }
+   render();
+ };
  stage.inert=true;match.resolvingExcalibur=true;syncTurnClock();
  let tx=null;
  const speed=1, still=reduced.matches;
@@ -11652,7 +11860,7 @@ async function runKrakenSequence(match){
  try{
   await frame(590,()=>{});if(!valid())return;
   const beforeWave=snapshot(),old=new Map(beforeWave.map(a=>[a.uid,a]));
-  Fable.krakenPhase(match,uid,0);render();
+  phase(0);
   const afterWave=new Map(snapshot().map(a=>[a.uid,a]));
   // Only cards actually carried into another row move during the wave. Keep
   // all other cards in their original positions until the wave has finished.
@@ -11685,7 +11893,7 @@ async function runKrakenSequence(match){
 
   // Resolve damage with the old formation retained; dead cards dissolve in
   // their former slots, and linked arrivals complete before any row reflows.
-  const prior=snapshot();prior.arrivalSeq=match.seq;match.visualDamage=[];Fable.krakenPhase(match,uid,1);render();
+  const prior=snapshot();prior.arrivalSeq=match.seq;match.visualDamage=[];phase(1);
   tx=holdRowLayout(prior,null,true);
   const arrivals=newArrivals(prior),reactive=new Set(arrivals.filter(reactiveArrival).map(u=>u.arrivalFX.source));
   const arrivalsHidden=arrivals.map(u=>$('[data-u="'+u.uid+'"]')).filter(Boolean),reactiveGhosts=[];
@@ -11719,7 +11927,7 @@ async function runKrakenSequence(match){
   // the generic free-space staging algorithm (which can pick the left side).
   // Open the new slots while the tentacles are still invisible.
   clear();if(rowVisualHold===tx)rowVisualHold=null;tx=null;
-  Fable.krakenPhase(match,uid,2);render();
+  phase(2);
   const end=snapshot().filter(a=>a.b&&a.id==='p2'&&a.krakenUid===uid&&!last.has(a.uid)).sort((a,b)=>a.b.left-b.b.left);let i=0;
   for(const a of end){a.spawn=i++;if(!still)a.el.style.opacity='0';}
   await slideCards(tentaclePrior.map(a=>[$('[data-u="'+a.uid+'"]'),cardPose(a.b)]),270,true);
@@ -11745,7 +11953,7 @@ async function runKrakenSequence(match){
   clear();if(g===match){
    if(tx&&valid())await releaseRowLayout(tx);
    match.resolvingExcalibur=false;
-   if(!stage.hidden){render();await flushHandFX();if(g===match&&!stage.hidden){stage.inert=false;schedule();}}
+   if(!stage.hidden){render();await flushHandFX();if(!replay&&g===match&&!stage.hidden){stage.inert=false;schedule();}}
   }
  }
 }
@@ -12040,9 +12248,9 @@ function endTurnAction(returnedPending=false){
  beginHandFX();g.visualDamage=[];
  const seq=g.visualSequence={kind:'general',events:[],groups:[],batch:0};
  if(!Fable.endTurn(g,returnedPending)){handFXState=null;g.visualSequence=null;return;}
- if(duel563)duel563.changed=true;
  g.visualSequence=null;chime('tap');
  const hourglass471=takeHourglass471(g);
+ recordDuelEffect({mode:'endTurn'},p,seq,hourglass471.length?{hourglass:hourglass471}:{});
  if(hourglass471.length)return presentTimedHourglass535(g,hourglass471,prior,()=>presentTurnBoard535(prior,p,null));
  return presentTurnBoard535(prior,p,seq);
 }
@@ -12059,7 +12267,7 @@ function timedScore535(units){
   }
  }
 }
-async function presentTimedHourglass535(match,jobs,prior,next){
+async function presentTimedHourglass535(match,jobs,prior,next,recordedArrivals=null){
  const valid=()=>g===match&&!stage.hidden;
  stage.inert=true;syncTurnClock();hideTip();clearAim();hideTurnBanner();
  if(reduced.matches)return presentHourglass471(match,jobs,prior,next);
@@ -12071,7 +12279,7 @@ async function presentTimedHourglass535(match,jobs,prior,next){
    if(!valid())return;
    const beforeRows=event.beforeRows;
    const births=Array.isArray(beforeRows)&&Number.isFinite(prior.arrivalSeq)
-    ?Fable.arrivalEvents535(match,prior.arrivalSeq).filter(u=>u.uid<=event.afterUid&&!u.arrivalFX?.dedicated&&!prior.some(a=>a.uid===u.uid))
+    ?(recordedArrivals||Fable.arrivalEvents535(match,prior.arrivalSeq)).filter(u=>u.uid<=event.afterUid&&!u.arrivalFX?.dedicated&&!prior.some(a=>a.uid===u.uid))
     :[];
    if(births.length&&beforeRows){
     const pre=beforeRows.flat(2),existing=new Set(prior.map(u=>u.uid));
@@ -12137,11 +12345,11 @@ async function presentTimedHourglass535(match,jobs,prior,next){
  }catch(e){console.warn('Timed spawn presentation',e);}
  if(valid())return next();
 }
-function presentTurnBoard535(prior,p,seq){
+function presentTurnBoard535(prior,p,seq,done=finishAction){
  // Preserve simultaneous damage batches and births at their exact boundary.
  // Hourglass has already used its own full-field presentation above.
  if(seq?.events?.length&&seq.arrivals?.some(u=>!u.arrivalFX?.dedicated)){
-  return runOrderedImpacts(g,{mode:'endTurn',id:'bc14',src:0,t:0},p,prior,null,seq,finishAction);
+  return runOrderedImpacts(g,{mode:'endTurn',id:'bc14',src:0,t:0},p,prior,null,seq,done);
  }
  const rowTx=renderHeldRows(prior),arrivals=newArrivals(prior),reactive=new Set(arrivals.filter(reactiveArrival).map(u=>u.arrivalFX.source)),ghosts=[];
  hideArrivals535(prior,arrivals);
@@ -12152,8 +12360,9 @@ function presentTurnBoard535(prior,p,seq){
    }else{const b=unitRect(a.uid)||a.b;visualPowerDelta(a,u,b,80);if(u.armor<a.armor)armorImpact(a.uid,b,80,a.armor,u.armor);}
  }
  const match=g,job=(async()=>{await waitForPlayEffects();for(const el of ghosts)el.remove();if(g===match&&!stage.hidden)await playBoardArrivals(prior,arrivals);})();
- return afterArrivals(finishHeldRows(rowTx,job),finishAction);
+ return afterArrivals(finishHeldRows(rowTx,job),done);
 }
+
 
 // End-of-round presentation state is separate from the rules engine.
 const resultScenes=new WeakMap();
@@ -12264,6 +12473,7 @@ function scheduleBlocked401(){
  return hiddenChoice401||confirmedSpecial||stage.inert||pendingPlay||dlg.open||!g||g.choice||g.followup||stage.hidden||g.initiativePending||g.redrawing||g.resolvingExcalibur;
 }
 function schedule(){
+ if(duel563?.viewing)return;
  clearTimeout(actionTimer);
  syncTurnClock();
  if(scheduleBlocked401()||bannerGate401)return;
@@ -12380,7 +12590,7 @@ function pauseTurnClock(){
  // The explicit pause menu is intentional. Card inspection, collections and choice
  // dialogs are not a free pause; the normal 60-second turn still runs there.
  const pauseMenu=!duel563&&dlg.open&&['menu','settings','rules'].includes(screen)&&!decisionContext();
- return !!(confirmedSpecial||stage.inert||pendingPlay?.landing||!g||g.resolvingExcalibur||g.status!=='play'||stage.hidden||pauseMenu||g.initiativePending||g.redrawing);
+ return !!(duel563?.viewing||confirmedSpecial||stage.inert||pendingPlay?.landing||!g||g.resolvingExcalibur||g.status!=='play'||stage.hidden||pauseMenu||g.initiativePending||g.redrawing);
 }
 function paintTurnClock(){
  const number=$('#right .clockNumber');if(!number||!g){paintDecisionClock();return;}
