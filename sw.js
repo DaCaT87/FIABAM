@@ -1,6 +1,6 @@
 'use strict';
 // Each release is cached as a unit. An incomplete install keeps the previous worker active.
-const version = '561';
+const version = '562';
 const cachePrefix = 'fiabam-app-' + self.registration.scope + '-';
 const current = cachePrefix + version;
 const here = path => new URL(path, self.registration.scope).href;

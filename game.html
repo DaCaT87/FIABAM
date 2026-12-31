@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#061722">
-<title>Fiabam · v561</title>
+<title>Fiabam · v562</title>
 <script>
 // The game frame is the viewport. Ignore transient empty sizes during startup.
 (function () {
@@ -11653,8 +11653,12 @@ function paintDecisionClock(){
  const remaining=d?decisionRemaining(d):(turnClock.match===g&&turnClock.serial===g.turnSerial?turnClock.remaining:TURN_LIMIT_MS);
  const limit=d?d.limit:TURN_LIMIT_MS;
  modal.hidden=false;modal.classList.toggle('urgent',remaining<=(d?5000:10000));
- modal.querySelector('span').textContent=overlay?(d?'Time remaining':'Turn time'):d.label;
- modal.querySelector('b').textContent=Math.ceil(remaining/1000)+' s';modal.querySelector('i').style.width=(100*Math.max(0,Math.min(1,remaining/limit)))+'%';
+ const label=modal.querySelector('span'),count=modal.querySelector('b');
+ const title=overlay?(d?'Time remaining':'Turn time'):d.label;
+ const time=Math.ceil(remaining/1000)+' s';
+ if(label.textContent!==title)label.textContent=title;
+ if(count.textContent!==time)count.textContent=time;
+ modal.querySelector('i').style.width=(100*Math.max(0,Math.min(1,remaining/limit)))+'%';
 }
 function pauseTurnClock(){
  // The explicit pause menu is intentional. Card inspection, collections and choice
@@ -12464,7 +12468,8 @@ function show(id,heading,content,size='',fixed=false){
    controls.insertAdjacentHTML('beforeend',button('hideChoice401','HIDE CARDS','softbtn'));
  }
  if(!dlg.open)dlg.showModal();
- if(cardOverlay){syncTurnClock();fitPopupRows();}else{fitPopupRows();syncTurnClock();}dlg.scrollTop=0;positionConsultClose417();
+ if(cardOverlay){syncTurnClock();fitPopupRows();}else{fitPopupRows();syncTurnClock();}if(id==='details'){syncReadAngle();fitInspector();}
+ dlg.scrollTop=0;positionConsultClose417();
 }
 function closeModal(resume=true){
  clearInspectorUnderlay448();
@@ -12779,12 +12784,51 @@ function fitInspector(){
    copy.classList.add(mode);
  }
 }
-new MutationObserver(()=>{
- if(dlg.open && dlg.classList.contains('inspect')){
-   dlg.scrollTop=0;
-   fitInspector();
- }
-}).observe(dlg,{childList:true,subtree:true,attributes:true,attributeFilter:['open']});
+// Opening a card or changing the carousel controls the reading position.
+ // Timer text and other live content must never reset a scrolled description.
+// Some mobile browsers suppress contextmenu when text selection is disabled.
+let pressMulligan=null;
+function endMulliganPress(){
+ if(pressMulligan)clearTimeout(pressMulligan.timer);
+ pressMulligan=null;
+}
+dlg.addEventListener('pointerdown',e=>{
+ endMulliganPress();
+ if(screen!=='swap'||redrawBusy||redrawHidden||e.pointerType!=='touch'||!e.isPrimary)return;
+ const el=e.target.closest('[data-swap][data-card]');
+ if(!el)return;
+ const timer=setTimeout(()=>{
+   endMulliganPress();
+   if(screen==='swap'&&el.isConnected&&!redrawBusy&&!redrawHidden)details(el.dataset.card,null,null,+el.dataset.swap);
+ },460);
+ pressMulligan={timer,x:e.clientX,y:e.clientY};
+});
+dlg.addEventListener('pointermove',e=>{
+ const a=pressMulligan;
+ if(a&&Math.hypot(e.clientX-a.x,e.clientY-a.y)>9)endMulliganPress();
+});
+for(const event of ['pointerup','pointercancel','contextmenu','close'])dlg.addEventListener(event,endMulliganPress);
+// Use frame coordinates when the phone is held upright but the board is sideways.
+// Native panning in nested rotated frames can follow the screen's other axis.
+let dragRead=null;
+function syncReadAngle(){
+ const transform=window.frameElement?.parentElement?.style.transform||'';
+ dlg.classList.toggle('readSideways',/rotate\(-?90deg\)/.test(transform));
+ dragRead=null;
+}
+syncReadAngle();
+window.addEventListener('resize',syncReadAngle);
+dlg.addEventListener('touchstart',e=>{
+ dragRead=e.touches.length===1&&dlg.matches('.inspect.readSideways')?{y:e.touches[0].clientY,top:dlg.scrollTop}:null;
+},{passive:true});
+dlg.addEventListener('touchmove',e=>{
+ if(!dragRead||e.touches.length!==1||!dlg.matches('.inspect.readSideways'))return;
+ const dist=dragRead.y-e.touches[0].clientY;
+ if(Math.abs(dist)<4)return;
+ if(e.cancelable)e.preventDefault();
+ dlg.scrollTop=dragRead.top+dist;
+},{passive:false});
+for(const event of ['touchend','touchcancel','close'])dlg.addEventListener(event,()=>dragRead=null);
 new ResizeObserver(fitInspector).observe(dlg);
 document.fonts.addEventListener('loadingdone',fitInspector);
 let inspectCarouselState=null;
@@ -12803,6 +12847,7 @@ function turnInspectCarousel(step){
  if(old)old.outerHTML=inspectorBody();
  $('#modalHeading').textContent=C[id].name;
  const next=dlg.querySelector(step>0?'[data-act="inspectNext"]':'[data-act="inspectPrev"]');
+ fitInspector();
  next?.focus({preventScroll:true});
  dlg.scrollTop=0;
 }
@@ -17113,5 +17158,13 @@ body #modal.inspect::backdrop,body.deckFlowActive #modal.inspect::backdrop{
  else window.addEventListener('resize',paint);
 })();
 </script>
+<style>
+#modal.inspect {overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch}
+#modal.inspect.readSideways {touch-action:none}
+@media(min-width:681px) and (max-height:600px){
+ #modal.inspect:not(.leaderInspect407) .decisionClockModal{width:30%;margin-left:7%;margin-right:0}
+ #modal.inspect:not(.leaderInspect407)>.exit{position:sticky;float:right;top:7px;right:9px;margin:7px 9px -48px -48px;z-index:18}
+}
+</style>
 </body>
 </html>
